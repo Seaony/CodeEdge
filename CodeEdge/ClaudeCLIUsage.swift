@@ -281,6 +281,8 @@ nonisolated enum ClaudeCLIUsageFetcher {
         }
         result["DISABLE_AUTOUPDATER"] = "1"
         result["TERM"] = "xterm-256color"
+        // 全屏渲染只重绘变化的格子，丢掉启动画面后会读不到周额度标题，固定用经典渲染。
+        result["CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"] = "1"
         return result
     }
 

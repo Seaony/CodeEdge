@@ -173,7 +173,7 @@ struct ClaudeUsageTests {
         #expect(usage.windows.isEmpty)
         #expect(usage.additionalWindows.map(\.id) == ["claude-weekly-scoped-fable"])
         #expect(usage.additionalWindows.first?.usedFraction == 0.17)
-        #expect(usage.providerCost?.period == "Monthly cap")
+        #expect(usage.providerCost?.period == AppLocalization.text("每月消费上限", "Monthly cap"))
         #expect(usage.providerCost?.limit == 100)
     }
 
@@ -205,6 +205,34 @@ struct ClaudeUsageTests {
         #expect(usage.windows.first?.usedFraction == 0.25)
         #expect(usage.providerCost?.used == 12.5)
         #expect(usage.providerCost?.limit == 50)
+    }
+
+    @Test
+    func showsUncappedEnterpriseMonthlySpendWithoutQuotaWindow() throws {
+        let data = Data(#"{"five_hour":null,"seven_day":null,"extra_usage":{"is_enabled":true,"monthly_limit":null,"used_credits":0}}"#.utf8)
+        let usage = try UsageParser.parse(data, descriptor: descriptor)
+
+        #expect(usage.windows.isEmpty)
+        #expect(usage.providerCost?.used == 0)
+        #expect(usage.providerCost?.limit == 0)
+        #expect(usage.providerCost?.period == AppLocalization.text("本月", "This month"))
+    }
+
+    @Test
+    func uncappedExtraUsageStaysHiddenWhenQuotaWindowsExist() throws {
+        let data = Data(#"{"five_hour":{"utilization":10},"extra_usage":{"is_enabled":true,"monthly_limit":null,"used_credits":500}}"#.utf8)
+        let usage = try UsageParser.parse(data, descriptor: descriptor)
+
+        #expect(usage.windows.map(\.id) == ["claude-five_hour"])
+        #expect(usage.providerCost == nil)
+    }
+
+    @Test
+    func explicitZeroCapWithoutWindowsStillFails() {
+        let data = Data(#"{"extra_usage":{"is_enabled":true,"monthly_limit":0,"used_credits":500}}"#.utf8)
+        #expect(throws: (any Error).self) {
+            try UsageParser.parse(data, descriptor: descriptor)
+        }
     }
 
     @Test
@@ -618,6 +646,7 @@ struct ClaudeUsageTests {
         #expect(environment["ANTHROPIC_AUTH_TOKEN"] == nil)
         #expect(environment["DISABLE_AUTOUPDATER"] == "1")
         #expect(environment["TERM"] == "xterm-256color")
+        #expect(environment["CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"] == "1")
     }
 
     @Test

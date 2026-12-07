@@ -53,7 +53,7 @@ final class UsageParserTests: XCTestCase {
         XCTAssertEqual(usage.windows.first?.id, "codex-primary")
         XCTAssertEqual(usage.windows.first?.label, "Weekly")
         XCTAssertEqual(usage.windows.first?.usedFraction, 0.38)
-        XCTAssertEqual(usage.plan, "Pro 20x")
+        XCTAssertEqual(usage.plan, "Pro")
     }
 
     func testCodexOnlyKeepsWeeklyRegardlessOfResponsePosition() throws {

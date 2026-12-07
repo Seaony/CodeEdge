@@ -170,11 +170,17 @@ nonisolated enum UsageParser {
             }
         }
 
+        // 有按模型的周额度时它才是真实额度，消费上限不再顶替成主窗口。
+        let hasScopedWeekly = additional.contains { $0.id.hasPrefix("claude-weekly-scoped-") }
+        let extra = response["extra_usage"] as? [String: Any]
+        let cap = numericValue(extra?["monthly_limit"] ?? extra?["monthly_credit_limit"])
+        // 企业版只开额外用量、不设月度上限且没有任何额度窗口时，只显示本月花费，对齐 CodexBar。
+        let uncapped = !isWeb && cap == nil && windows.isEmpty && !hasScopedWeekly
         let providerCost: ProviderCostSummary? = {
-            guard let extra = response["extra_usage"] as? [String: Any],
+            guard let extra,
                   isWeb || (extra["is_enabled"] as? Bool) == true,
                   let used = numericValue(extra["used_credits"]),
-                  let limit = numericValue(extra["monthly_limit"] ?? extra["monthly_credit_limit"])
+                  let limit = cap ?? (uncapped ? 0 : nil)
             else { return nil }
             let currency = ((extra["currency"] as? String) ?? "USD")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -182,12 +188,12 @@ nonisolated enum UsageParser {
                 used: used / 100,
                 limit: limit / 100,
                 currencyCode: currency.isEmpty ? "USD" : currency,
-                period: "Monthly cap",
+                period: uncapped
+                    ? AppLocalization.text("本月", "This month")
+                    : AppLocalization.text("每月消费上限", "Monthly cap"),
                 balance: nil
             )
         }()
-        // 有按模型的周额度时它才是真实额度，消费上限不再顶替成主窗口。
-        let hasScopedWeekly = additional.contains { $0.id.hasPrefix("claude-weekly-scoped-") }
         if windows.isEmpty, !hasScopedWeekly, let providerCost, providerCost.limit > 0 {
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -200,7 +206,7 @@ nonisolated enum UsageParser {
             )]
         }
         // 主窗口都是空的、只有按模型的附加额度时也算有额度数据，对齐 CodexBar。
-        guard !windows.isEmpty || !additional.isEmpty else { return nil }
+        guard !windows.isEmpty || !additional.isEmpty || (uncapped && providerCost != nil) else { return nil }
         return ProviderUsage(
             id: descriptor.id,
             state: .ready,
@@ -386,9 +392,9 @@ nonisolated enum UsageParser {
         ],
         "codex": [
             "guest": "Guest", "free": "Free", "go": "Go", "plus": "Plus",
-            "plus plan": "Plus", "chatgpt plus": "Plus", "pro": "Pro 20x",
-            "codex pro": "Pro 20x", "prolite": "Pro 5x", "pro lite": "Pro 5x",
-            "codex pro lite": "Pro 5x", "free workspace": "Free Workspace", "team": "Team",
+            "plus plan": "Plus", "chatgpt plus": "Plus", "pro": "Pro",
+            "codex pro": "Pro", "prolite": "Pro Lite", "pro lite": "Pro Lite",
+            "codex pro lite": "Pro Lite", "free workspace": "Free Workspace", "team": "Team",
             "business": "Business", "education": "Education", "quorum": "Quorum",
             "k12": "K12", "enterprise": "Enterprise", "edu": "Edu",
         ],

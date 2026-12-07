@@ -117,7 +117,7 @@ struct CodexUsageTests {
         #expect(usage.windows.count == 1)
         #expect(usage.windows[0].label == "Weekly")
         #expect(usage.windows[0].usedFraction == 0.38)
-        #expect(usage.plan == "Pro 20x")
+        #expect(usage.plan == "Pro")
         #expect(usage.details.isEmpty)
     }
 
@@ -275,7 +275,7 @@ struct CodexUsageTests {
         #expect(usage.windows.map(\.usedFraction) == [0.38])
         #expect(usage.windows.count == 1)
         #expect(usage.balance == AppLocalization.text("42.50 Credits", "42.50 credits"))
-        #expect(usage.plan == "Pro 20x")
+        #expect(usage.plan == "Pro")
         #expect(usage.updatedAt == Self.now)
     }
 
