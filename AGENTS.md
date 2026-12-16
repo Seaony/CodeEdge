@@ -28,7 +28,7 @@ CodeEdge 是使用 SwiftUI 与 AppKit 构建的原生 macOS 应用，用悬浮�
 - `CodeEdge/LegacyMigration.swift`：启动入口在任何偏好或单例初始化前迁移旧设置、钥匙串和 Application Support；只补新域缺失项，保留旧凭据。持久化 ID `yomi-overview` 和模型缓存键前缀 `yomi-fallback:` 沿用旧标识。
 - `CodeEdge/ProviderPreferences.swift`：Provider 启用状态与密钥的钥匙串存储。
 - `CodeEdge/UsageParser.swift`：接口返回解析与缓存恢复。
-- `scripts/release-config.sh`、`docs/RELEASING.md`：发版配置与说明。发版用全局技能 `mac-release` 的共用脚本，会公证、推送标签并创建 GitHub Release。
+- `scripts/release-config.sh`、`docs/RELEASING.md`、`.github/workflows/release.yml`：发版已迁移至 Mac mini 的 GitHub Self-hosted Runner（`Seaony/mac-release-hub`），**不在主力机本地构建、签名或公证**。
 
 ## 实现约束
 
@@ -64,4 +64,4 @@ xcodebuild \
 
 - 每次完成代码修改后，重新启动上述最新 Debug 构建供用户检查。
 - 可以用 UI 自动化做测试和视觉验收，但只能用不占用真实鼠标和键盘焦点的后台方式（如 cua-driver 按元素操作、发给指定进程的事件、虚拟机里的独立连接），不能移动用户的光标或抢前台焦点。
-- commit、push 和发布新版本不用逐次征求用户确认：改动验证通过后直接提交并推送，值得发版时按全局技能 `mac-release` 运行共用发版脚本，事后汇报。
+- commit、push 和发布新版本不用逐次征求用户确认（但遵守全局推送授权规则）：改动验证通过推上 `origin/master` 后，正式发版通过推送注释标签 `git tag -a v<版本号> -m "CodeEdge <版本号>" && git push origin v<版本号>` 触发 Mac mini Runner（试跑或附临时 `release_note` 用 `gh workflow run release.yml --ref master -f version=<版本号> -f dry_run=<true|false>`），并用 `gh run watch <run_id> --exit-status` 盯到成功且核实线上 Release 后再汇报；超时或断网直接 `gh run rerun <run_id>`，绝不回退本地发版。

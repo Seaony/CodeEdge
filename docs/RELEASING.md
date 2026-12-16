@@ -2,7 +2,7 @@
 
 CodeEdge 使用 Sparkle 进行应用内更新，更新文件托管在 GitHub Releases。发布版本用 Developer ID 签名并经过 Apple 公证，用户下载后可以直接打开。
 
-发版用所有 App 共用的脚本 `~/.agents/skills/mac-release/scripts/mac-release`（全局技能 `mac-release`，用法和失败重跑说明见它的 `SKILL.md`）。CodeEdge 自己的差异写在 `scripts/release-config.sh`：用 `scripts/dmg/` 的配置打 DMG，用 `scripts/validate-release.sh` 检查产物。脚本依次：
+CodeEdge 正式发版已迁移至局域网 Mac mini 的 GitHub Self-hosted Runner（`.github/workflows/release.yml` → 私有中心仓 `Seaony/mac-release-hub`），**不再在主力机本地构建或公证**；源码推上 `origin/master` 后推 `v<版本号>` 标签即可自动触发（试跑用 `gh workflow run release.yml --ref master -f version=<版本号> -f dry_run=true`）。CodeEdge 自己的差异写在 `scripts/release-config.sh`：用 `scripts/dmg/` 的配置打 DMG，用 `scripts/validate-release.sh` 检查产物。脚本依次：
 
 1. 检查分支、工作区、远端同步、GitHub 登录、签名证书、公证凭据、Sparkle 密钥和版本是否已发布。
 2. 按上一个正式 Release 的 `appcast.xml` 把 build number 加 1。
