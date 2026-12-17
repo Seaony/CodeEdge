@@ -705,7 +705,7 @@ nonisolated enum DoubaoUsageFetcher {
             let errors = Pipe()
             process.executableURL = executable
             process.arguments = ["usage", "plan", "--format", "json"]
-            process.environment = environment
+            process.environment = environment.merging(["ARKCLI_NO_UPDATE_NOTIFIER": "1"]) { _, new in new }
             process.standardOutput = output
             process.standardError = errors
             let stdout = BoundedCapture(limit: 256 * 1024)
@@ -744,8 +744,12 @@ nonisolated enum DoubaoUsageFetcher {
             let errorResult = stderr.snapshot()
             guard !outputResult.exceeded else { throw DoubaoUsageError.cliOutputTooLarge }
             guard process.terminationStatus == 0 else {
-                let message = compact(String(decoding: errorResult.data, as: UTF8.self))
-                if isAuthenticationError(message) { throw DoubaoUsageError.cliAuthenticationRequired }
+                // 先用完整错误判断登录过期，再截断，否则关键词可能被截掉
+                let raw = String(decoding: errorResult.data, as: UTF8.self)
+                let json = try? JSONSerialization.jsonObject(with: errorResult.data) as? [String: Any]
+                let fullMessage = json.flatMap(errorMessage) ?? raw
+                if isAuthenticationError(fullMessage) { throw DoubaoUsageError.cliAuthenticationRequired }
+                let message = compact(fullMessage)
                 throw DoubaoUsageError.cliFailed(
                     process.terminationStatus,
                     message.isEmpty ? "unknown error" : message
@@ -922,6 +926,15 @@ nonisolated enum DoubaoUsageFetcher {
         return text.isEmpty ? "HTTP \(status)" : text
     }
 
+    private static func errorMessage(_ json: [String: Any]) -> String? {
+        let error = json["error"] as? [String: Any]
+        for case let message as String in [error?["message"], json["message"]] {
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
+    }
+
     private static func compact(_ text: String) -> String {
         let value = text.components(separatedBy: .newlines).joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -933,6 +946,7 @@ nonisolated enum DoubaoUsageFetcher {
         return [
             "not logged in", "not authenticated", "authentication required", "login required",
             "please login", "please log in",
+            "arkcli auth login", "credentialinvalid", "requires volcengine ark sso sts",
         ].contains { value.contains($0) }
     }
 

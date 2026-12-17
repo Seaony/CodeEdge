@@ -69,8 +69,8 @@ nonisolated enum MuseAIUsageFetcher {
         let (body, response): (String, HTTPURLResponse)
         if let existing = cachedActionID?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
             let initial = try await request(path: "/", cookie: cookie, actionID: existing, session: requestSession)
-            if signedOut(initial.1) { throw MuseAIUsageError.loginRequired }
-            if !actionNeedsRediscovery(initial.1) {
+            if signedOut(initial.1, body: initial.0) { throw MuseAIUsageError.loginRequired }
+            if !actionNeedsRediscovery(initial.1, body: initial.0) {
                 // 408/429/500 等瞬态失败不丢弃已缓存的 actionID。
                 (body, response) = initial
             } else {
@@ -78,16 +78,16 @@ nonisolated enum MuseAIUsageFetcher {
                 let freshID = try await discoverAction(cookie: cookie, session: requestSession)
                 await actionIDCacheUpdate(freshID)
                 let retried = try await request(path: "/", cookie: cookie, actionID: freshID, session: requestSession)
-                if signedOut(retried.1) { throw MuseAIUsageError.loginRequired }
-                if actionNeedsRediscovery(retried.1) { throw MuseAIUsageError.actionNotFound }
+                if signedOut(retried.1, body: retried.0) { throw MuseAIUsageError.loginRequired }
+                if actionNeedsRediscovery(retried.1, body: retried.0) { throw MuseAIUsageError.actionNotFound }
                 (body, response) = retried
             }
         } else {
             let freshID = try await discoverAction(cookie: cookie, session: requestSession)
             await actionIDCacheUpdate(freshID)
             let fresh = try await request(path: "/", cookie: cookie, actionID: freshID, session: requestSession)
-            if signedOut(fresh.1) { throw MuseAIUsageError.loginRequired }
-            if actionNeedsRediscovery(fresh.1) { throw MuseAIUsageError.actionNotFound }
+            if signedOut(fresh.1, body: fresh.0) { throw MuseAIUsageError.loginRequired }
+            if actionNeedsRediscovery(fresh.1, body: fresh.0) { throw MuseAIUsageError.actionNotFound }
             (body, response) = fresh
         }
         guard response.statusCode == 200 else { throw UsageCollectionError.requestFailed(response.statusCode) }
@@ -149,7 +149,7 @@ nonisolated enum MuseAIUsageFetcher {
 
     private static func discoverAction(cookie: String, session: URLSession) async throws -> String {
         let (page, response) = try await request(path: "/", cookie: cookie, session: session)
-        if signedOut(response) { throw MuseAIUsageError.loginRequired }
+        if signedOut(response, body: page) { throw MuseAIUsageError.loginRequired }
         guard response.statusCode == 200 else { throw UsageCollectionError.requestFailed(response.statusCode) }
         let paths = Array(chunkPaths(page).prefix(96))
         var text = ""
@@ -224,14 +224,17 @@ nonisolated enum MuseAIUsageFetcher {
         return (body, http)
     }
 
-    static func actionNeedsRediscovery(_ response: HTTPURLResponse) -> Bool {
+    static func actionNeedsRediscovery(_ response: HTTPURLResponse, body: String = "") -> Bool {
         // muse.ai 重新部署后旧 actionID 可能返回 400、404 或 409。
-        !signedOut(response) && [400, 404, 409].contains(response.statusCode)
+        !signedOut(response, body: body) && [400, 404, 409].contains(response.statusCode)
     }
 
-    private static func signedOut(_ response: HTTPURLResponse) -> Bool {
+    // 登出后站点会返回 200 的落地页，只能靠页面里的登录状态识别；去掉引号前的转义后再匹配，兼容 React flight 数据。
+    static func signedOut(_ response: HTTPURLResponse, body: String = "") -> Bool {
         response.statusCode == 401 || response.statusCode == 403
             || (response.value(forHTTPHeaderField: "Location") ?? "").hasPrefix("https://auth.muse.ai/")
+            || body.replacingOccurrences(of: #"\\+""#, with: "\"", options: .regularExpression)
+                .contains(#""prelude":{"user":{"kind":"loggedOut""#)
     }
 
     static func chunkPaths(_ body: String) -> [String] {

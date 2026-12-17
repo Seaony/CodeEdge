@@ -784,6 +784,14 @@ private struct ProviderRailItem: View {
            }) {
             return bonus
         }
+        // Teams 个人额度用尽时，改显示还有剩余的组织余额。
+        if descriptor.id.rawValue == "qoder",
+           let primary = usage.windows.first,
+           primary.clampedFraction >= 1,
+           let balance = usage.additionalWindows.first(where: { $0.id == "qoder-balance" }),
+           balance.clampedFraction < 1 {
+            return balance
+        }
         if descriptor.id.rawValue == "deepseek",
            let balance = usage.additionalWindows.first(where: { $0.id == "deepseek-balance" }) {
             return balance

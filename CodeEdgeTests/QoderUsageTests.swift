@@ -257,6 +257,87 @@ struct QoderUsageTests {
         #expect(QoderWebSite(cacheKey: QoderWebSite.china.cacheKey) == .china)
     }
 
+    // MARK: Teams 组织余额
+
+    private nonisolated static let emptyMemberJSON = """
+    {"totalQuota":{"quotaSummary":{"usedValue":0,"limitValue":0,"remainingValue":0}},
+     "nextResetAt":"2024-09-01T00:00:00Z"}
+    """
+
+    private static func fetchEmpty(
+        _ routes: @escaping @Sendable (String) -> (Int, String)?,
+        recorder: QoderPathRecorder = QoderPathRecorder()
+    ) async throws -> QoderUsageSnapshot {
+        QoderTestURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            recorder.append(path)
+            if path == "/api/v2/me/usages/big_model_credits" { return (200, Data(emptyMemberJSON.utf8)) }
+            guard let (status, body) = routes(path) else { throw URLError(.badServerResponse) }
+            return (status, Data(body.utf8))
+        }
+        defer { QoderTestURLProtocol.handler = nil }
+        return try await QoderUsageFetcher.fetch(cookieHeader: "sid=abc", session: session(), now: now)
+    }
+
+    @Test
+    func standardTeamsShowsOrganizationBalanceAndRefreshDate() async throws {
+        let snapshot = try await Self.fetchEmpty { path in
+            path == "/sash/api/v2/me/usage" ? (200, """
+            {"displayMode":"qoder","qoderUsage":{"usageType":"credits","userType":"teams","refreshAt":"2024-10-01T00:00:00Z",
+             "orgResourcePackage":{"used":1200,"cap":5000,"remaining":3800,"available":true}}}
+            """) : nil
+        }
+        let usage = snapshot.toProviderUsage()
+        #expect(usage.windows.first?.usedFraction == 1)
+        #expect(usage.windows.first?.resetsAt == ISO8601DateFormatter().date(from: "2024-10-01T00:00:00Z"))
+        let balance = try #require(usage.additionalWindows.first { $0.id == "qoder-balance" })
+        #expect(abs(balance.usedFraction - 0.24) < 0.0001)
+        #expect(balance.detail == "1,200 / 5,000 credits")
+    }
+
+    @Test
+    func enterpriseTeamsReadsOnlySharedQuotaAndPlanDate() async throws {
+        let recorder = QoderPathRecorder()
+        let snapshot = try await Self.fetchEmpty({ path in
+            switch path {
+            case "/sash/api/v2/me/usage": (200, #"{"displayMode":"enterprise"}"#)
+            case "/api/v1/me/organization-shared-usages/big_model_credits": (200, """
+                {"shared_quota":{"quota_summary":{"used_value":300,"limit_value":1000,"remaining_value":700}},
+                 "organization_pool":{"quota_summary":{"used_value":9,"limit_value":99999,"remaining_value":99990}}}
+                """)
+            case "/api/v1/me/userplan": (200, #"{"next_refresh_date":1727740800000,"end_date":0}"#)
+            default: nil
+            }
+        }, recorder: recorder)
+        let usage = snapshot.toProviderUsage()
+        let balance = try #require(usage.additionalWindows.first { $0.id == "qoder-balance" })
+        #expect(abs(balance.usedFraction - 0.3) < 0.0001)
+        #expect(balance.detail == "300 / 1,000 credits")
+        #expect(usage.windows.first?.resetsAt == Date(timeIntervalSince1970: 1_727_740_800))
+    }
+
+    @Test
+    func optionalLookupFailuresKeepMemberSnapshot() async throws {
+        let snapshot = try await Self.fetchEmpty { path in
+            path == "/sash/api/v2/me/usage" ? (500, "") : nil
+        }
+        #expect(snapshot.organization == nil)
+        #expect(snapshot.toProviderUsage().additionalWindows.isEmpty)
+        #expect(snapshot.resetsAt == ISO8601DateFormatter().date(from: "2024-09-01T00:00:00Z"))
+    }
+
+    @Test
+    func memberWithPlanQuotaNeverRequestsOrganizationData() async throws {
+        let recorder = QoderPathRecorder()
+        QoderTestURLProtocol.handler = { request in
+            recorder.append(request.url?.path ?? "")
+            return (200, Data(Self.quotaJSON.utf8))
+        }
+        defer { QoderTestURLProtocol.handler = nil }
+        _ = try await QoderUsageFetcher.fetch(cookieHeader: "sid=abc", session: Self.session(), now: Self.now)
+        #expect(recorder.paths == ["/api/v2/me/usages/big_model_credits"])
+    }
+
     private static func session() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [QoderTestURLProtocol.self]
@@ -359,4 +440,11 @@ private final class QoderTestURLProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+private final class QoderPathRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String] = []
+    var paths: [String] { lock.withLock { storage } }
+    func append(_ path: String) { lock.withLock { storage.append(path) } }
 }

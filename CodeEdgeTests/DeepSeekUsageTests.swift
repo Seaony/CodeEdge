@@ -7,6 +7,33 @@ struct DeepSeekUsageTests {
     private static let now = Date(timeIntervalSince1970: 1_776_508_800)
 
     @Test
+    func byAPIKeyRequestTotalsIncludeServerSideFunctionCalls() throws {
+        let day = Int(Self.now.timeIntervalSince1970)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let amount = Data("""
+        {"code":0,"data":{"biz_code":0,"biz_data":{
+          "series":[{"model":"deepseek-chat","buckets":[{"time":\(day),"usage":{
+            "PROMPT_CACHE_HIT_TOKEN":"100","PROMPT_CACHE_MISS_TOKEN":50,"RESPONSE_TOKEN":25,
+            "REQUEST":8675,"FUNCTION_CALL":13}}]}],
+          "function_series":[{"model":"server-tool-search","buckets":[
+            {"time":\(day - 86400),"usage":{"FUNCTION_CALL":2}},
+            {"time":\(day),"usage":{"FUNCTION_CALL":"3","REQUEST":3}},
+            {"time":\(day - 30 * 86400),"usage":{"FUNCTION_CALL":20}}]}]}}}
+        """.utf8)
+        let cost = Data(#"{"code":0,"data":{"biz_code":0,"biz_data":{"data":[]}}}"#.utf8)
+        let summary = try DeepSeekUsageCostParser.parseByAPIKey(
+            amountData: amount, costData: cost, now: Self.now, calendar: calendar,
+            start: Date(timeIntervalSince1970: TimeInterval(day - 7 * 86400)),
+            end: Date(timeIntervalSince1970: TimeInterval(day + 86400)))
+        #expect(summary.requestCount == 8678)
+        #expect(summary.currentMonthRequestCount == 8680)
+        // Token 不受工具调用影响。
+        #expect(summary.currentMonthTokens == 175)
+        #expect(summary.daily.map(\.requestCount) == [2, 8678])
+    }
+
+    @Test
     func credentialResolutionMatchesCodexBarPriorityAndCleaning() {
         #expect(DeepSeekUsageFetcher.resolvedAPIKey(
             configured: " 'configured' ",

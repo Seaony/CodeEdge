@@ -18,6 +18,8 @@ nonisolated enum AlibabaCodingPlanFetcher {
                 : "https://bailian-cs.console.aliyun.com"
         }
 
+        var rpcURL: URL { URL(string: rpcGateway)!.appending(path: "data/api.json") }
+
         var dashboard: URL {
             URL(string: self == .international
                 ? "https://modelstudio.console.alibabacloud.com/ap-southeast-1/?tab=coding-plan#/efm/coding_plan"
@@ -37,6 +39,28 @@ nonisolated enum AlibabaCodingPlanFetcher {
         }
         var consoleSite: String { self == .international ? "MODELSTUDIO_ALIBABACLOUD" : "BAILIAN_ALIYUN" }
         var rpcAction: String { self == .international ? "IntlBroadScopeAspnGateway" : "BroadScopeAspnGateway" }
+    }
+
+    /// 同一份会话按请求目标分别生成 Cookie 头；手动 Cookie 三处共用。
+    struct Cookies {
+        let api: String
+        let dashboard: String
+        let userInfo: String
+
+        init(header: String) {
+            api = header
+            dashboard = header
+            userInfo = header
+        }
+
+        init?(cookies: [HTTPCookie], region: Region) {
+            guard let api = AlibabaCodingPlanFetcher.header(from: cookies, url: region.rpcURL)
+            else { return nil }
+            self.api = api
+            dashboard = AlibabaCodingPlanFetcher.header(from: cookies, url: region.dashboard) ?? ""
+            userInfo = AlibabaCodingPlanFetcher.header(
+                from: cookies, url: URL(string: region.gateway)!.appending(path: "tool/user/info.json")) ?? ""
+        }
     }
 
     private static let quotaAction = "zeldaEasy.broadscope-bailian.codingPlan.queryCodingPlanInstanceInfoV2"
@@ -62,13 +86,13 @@ nonisolated enum AlibabaCodingPlanFetcher {
             ?? .international
         let cleaned = clean(credential)
         if cleaned.contains("=") {
-            return try await fetchCookie(cookie: cleaned, region: region, session: session, now: now)
+            return try await fetchCookie(cookies: Cookies(header: cleaned), region: region, session: session, now: now)
         }
         if !cleaned.isEmpty {
             return try await fetchAPI(key: cleaned, region: region, session: session, now: now)
         }
-        if let cookie = automaticCookie() {
-            return try await fetchCookie(cookie: cookie, region: region, session: session, now: now)
+        if let cookies = automaticCookies(region: region) {
+            return try await fetchCookie(cookies: cookies, region: region, session: session, now: now)
         }
         throw UsageCollectionError.missingCredential
     }
@@ -182,9 +206,10 @@ nonisolated enum AlibabaCodingPlanFetcher {
     }
 
     private static func fetchCookie(
-        cookie: String, region: Region, session: URLSession, now: Date
+        cookies: Cookies, region: Region, session: URLSession, now: Date
     ) async throws -> ProviderUsage {
-        let secToken = try await resolveSECToken(cookie: cookie, region: region, session: session)
+        let cookie = cookies.api
+        let secToken = try await resolveSECToken(cookies: cookies, region: region, session: session)
         var components = URLComponents(string: region.rpcGateway)!
         components.path = "/data/api.json"
         components.queryItems = [
@@ -245,18 +270,18 @@ nonisolated enum AlibabaCodingPlanFetcher {
         return try parse(data: data, now: now)
     }
 
-    private static func resolveSECToken(cookie: String, region: Region, session: URLSession) async throws -> String {
+    private static func resolveSECToken(cookies: Cookies, region: Region, session: URLSession) async throws -> String {
         if let html = try? await textRequest(
-            url: region.dashboard, cookie: cookie, accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            url: region.dashboard, cookie: cookies.dashboard, accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             session: session
         ), let token = secToken(in: html) { return token }
         let userInfo = URL(string: region.gateway)!.appending(path: "tool/user/info.json")
         if let text = try? await textRequest(
-            url: userInfo, cookie: cookie, accept: "application/json, text/plain, */*", session: session
+            url: userInfo, cookie: cookies.userInfo, accept: "application/json, text/plain, */*", session: session
         ), let data = text.data(using: .utf8),
            let object = try? JSONSerialization.jsonObject(with: data),
            let token = findString(keys: ["secToken", "sec_token"], in: expand(object)) { return token }
-        if let token = cookieValue("sec_token", cookie) { return token }
+        if let token = cookieValue("sec_token", cookies.api) { return token }
         throw UsageCollectionError.missingCredential
     }
 
@@ -274,19 +299,59 @@ nonisolated enum AlibabaCodingPlanFetcher {
         return text
     }
 
-    private static func automaticCookie() -> String? {
+    /// 只取与所选区域请求地址匹配的未过期 Cookie，避免国际站和大陆站的同名 Cookie 混用。
+    static func isAuthenticated(_ cookies: [HTTPCookie], region: Region) -> Bool {
+        let target = region.rpcURL
+        let names = Set(cookies.compactMap { cookie -> String? in
+            guard matches(cookie, url: target), !cookie.value.isEmpty,
+                  cookie.expiresDate ?? .distantFuture > Date() else { return nil }
+            return cookie.name
+        })
+        return names.contains("login_aliyunid_ticket")
+            && (names.contains("login_aliyunid_pk") || names.contains("login_current_pk")
+                || names.contains("login_aliyunid"))
+    }
+
+    private static func matches(_ cookie: HTTPCookie, url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !domain.isEmpty, host == domain || host.hasSuffix(".\(domain)") else { return false }
+        let cookiePath = cookie.path.isEmpty ? "/" : cookie.path
+        let path = url.path.isEmpty ? "/" : url.path
+        let directory = cookiePath.hasSuffix("/") ? cookiePath : cookiePath + "/"
+        return path == cookiePath || path.hasPrefix(directory)
+    }
+
+    /// 同名 Cookie 取路径最长、域名最长、过期最晚的一条。
+    static func header(from cookies: [HTTPCookie], url: URL) -> String? {
+        var byName: [String: HTTPCookie] = [:]
+        for cookie in cookies where !cookie.name.isEmpty && !cookie.value.isEmpty
+            && cookie.expiresDate ?? .distantFuture > Date() && matches(cookie, url: url) {
+            if let old = byName[cookie.name], sortKey(old) > sortKey(cookie) { continue }
+            byName[cookie.name] = cookie
+        }
+        guard !byName.isEmpty else { return nil }
+        return byName.values.sorted { $0.name < $1.name }.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    private static func sortKey(_ cookie: HTTPCookie) -> (Int, Int, Double) {
+        (cookie.path.count, cookie.domain.count, cookie.expiresDate?.timeIntervalSince1970 ?? 0)
+    }
+
+    private static func automaticCookies(region: Region) -> Cookies? {
         let client = BrowserCookieClient()
-        let query = BrowserCookieQuery(domains: cookieDomains)
+        // 只查询与所选区域控制台相关的域名
+        let hosts = [region.consoleDomain, URL(string: region.rpcGateway)?.host ?? ""]
+        let query = BrowserCookieQuery(domains: cookieDomains.filter { domain in
+            hosts.contains { $0 == domain || $0.hasSuffix(".\(domain)") }
+        })
         for browser in Browser.defaultImportOrder {
             guard let sources = try? BrowserCookieAccess.records(matching: query, in: browser, client: client) else { continue }
             for source in sources {
                 let cookies = BrowserCookieClient.makeHTTPCookies(source.records, origin: query.origin)
-                let names = Set(cookies.map(\.name))
-                let authenticated = names.contains("login_aliyunid_ticket")
-                    && (names.contains("login_aliyunid_pk") || names.contains("login_current_pk")
-                        || names.contains("login_aliyunid"))
-                guard authenticated else { continue }
-                return cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                guard isAuthenticated(cookies, region: region),
+                      let result = Cookies(cookies: cookies, region: region) else { continue }
+                return result
             }
         }
         return nil

@@ -118,6 +118,7 @@ struct ClaudeWebOrganizationFallbackTests {
     private func load(
         organization: String = "",
         extraOrganizations: Int = 0,
+        personalResponse: String = ClaudeWebOrganizationFallbackTests.empty,
         teamResponse: (Int, String) = (200, ClaudeWebOrganizationFallbackTests.team),
         spendOnlyPersonal: Bool = false,
         personalSpend: (Int, String)? = nil,
@@ -136,7 +137,7 @@ struct ClaudeWebOrganizationFallbackTests {
                  {"uuid":"org-team","capabilities":["raven","chat"]},
                  {"uuid":"org-api","capabilities":["api","console_billing"]}\#(extras)]
                 """#)
-            case "/api/organizations/org-personal/usage": return (200, Self.empty)
+            case "/api/organizations/org-personal/usage": return (200, personalResponse)
             case "/api/organizations/org-team/usage": return teamResponse
             case "/api/organizations/org-personal/overage_spend_limit" where personalSpend != nil:
                 return personalSpend!
@@ -179,6 +180,51 @@ struct ClaudeWebOrganizationFallbackTests {
         #expect(usage.plan != nil)
         #expect(paths.filter { $0 == "/api/account" }.count == 1)
         #expect(!paths.contains { $0.contains("org-api") })
+    }
+
+    private static func duetBlock(reset: String, ends: String = "2100-01-09T07:59:59Z") -> String {
+        #"{"maple_sundial":{"started":true,"limit_dollars":500,"remaining_dollars":375.25,"resets_at":"\#(reset)","ends_at":"\#(ends)"}}"#
+    }
+
+    @Test
+    func activeDuetCreditKeepsItsOrganizationAndShowsAsOwnWindow() async throws {
+        let (usage, paths) = try await load(personalResponse: Self.duetBlock(reset: "2099-12-12T14:00:00+00:00"))
+        let duet = try #require(usage.additionalWindows.first { $0.id == "claude-duet-credit" })
+        #expect(usage.state == .ready)
+        #expect(usage.windows.isEmpty)
+        #expect(abs(duet.usedFraction - 0.2495) < 1e-9)
+        #expect(duet.detail == "$375.25 / $500.00")
+        #expect(!paths.contains { $0.contains("org-team") })
+    }
+
+    @Test
+    func expiredDuetCreditDoesNotBlockOrganizationFallback() async throws {
+        let (usage, paths) = try await load(personalResponse: Self.duetBlock(reset: "2000-12-12T14:00:00Z"))
+        #expect(paths.contains("/api/organizations/org-team/usage"))
+        #expect(usage.windows.map(\.label) == ["Session", "Weekly"])
+        #expect(!usage.additionalWindows.contains { $0.id == "claude-duet-credit" })
+    }
+
+    @Test
+    func duetCreditExpiresBeforeResetWhenPromotionEndsSooner() throws {
+        let data = Data(Self.duetBlock(reset: "2100-01-12T14:00:00Z", ends: "2100-01-09T07:59:59Z").utf8)
+        let window = try #require(ClaudeWebUsageFetcher.duetWindow(from: data, now: Date()))
+        #expect(window.resetsAt == ISO8601DateFormatter().date(from: "2100-01-09T07:59:59Z"))
+        #expect(window.detail?.contains(AppLocalization.text("到期", "expires")) == true)
+        #expect(ClaudeWebUsageFetcher.duetWindow(
+            from: data, now: ISO8601DateFormatter().date(from: "2100-01-09T08:00:00Z")!) == nil)
+    }
+
+    @Test(arguments: [
+        "null", "{}", "[]",
+        #"{"started":false,"limit_dollars":500,"remaining_dollars":500,"resets_at":"2099-12-12T14:00:00Z","ends_at":"2100-01-09T07:59:59Z"}"#,
+        #"{"started":true,"limit_dollars":500,"remaining_dollars":501,"resets_at":"2099-12-12T14:00:00Z","ends_at":"2100-01-09T07:59:59Z"}"#,
+        #"{"started":true,"limit_dollars":0,"remaining_dollars":0,"resets_at":"2099-12-12T14:00:00Z","ends_at":"2100-01-09T07:59:59Z"}"#,
+        #"{"started":true,"limit_dollars":500,"remaining_dollars":100,"resets_at":"not-a-date","ends_at":"2100-01-09T07:59:59Z"}"#,
+    ])
+    func invalidOrInactiveDuetCreditIsIgnored(block: String) {
+        let data = Data(#"{"five_hour":{"utilization":12},"maple_sundial":\#(block)}"#.utf8)
+        #expect(ClaudeWebUsageFetcher.duetWindow(from: data, now: Date()) == nil)
     }
 
     @Test

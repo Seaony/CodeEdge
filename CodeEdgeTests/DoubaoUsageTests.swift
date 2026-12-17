@@ -345,6 +345,7 @@ struct DoubaoUsageTests {
         defer { try? FileManager.default.removeItem(at: root) }
         try #"""
         #!/bin/sh
+        [ "$ARKCLI_NO_UPDATE_NOTIFIER" = "1" ] || exit 2
         if [ "$*" != "usage plan --format json" ]; then exit 2; fi
         printf '%s\n' '{"items":[{"product":"coding-plan","periods":[{"label":"session","percent":42}]}]}'
         """#.write(to: executable, atomically: true, encoding: .utf8)
@@ -383,6 +384,52 @@ struct DoubaoUsageTests {
                 environment: [:]
             )
         }
+    }
+
+    @Test(arguments: [
+        "not logged in; run arkcli auth login",
+        """
+        {"ok":false,"error":{"type":"error","message":"auto-discover subscriptions: trade.list_subscribe: ark: ListSubscribeTrade: ark: ListSubscribeTrade requires Volcengine Ark SSO STS, please run 'arkcli auth login volc-sso': broker ExchangeSTS failed with code \\"CredentialInvalid\\" (HTTP 401)"}}
+        """,
+        #"{"ok":false,"error":{"message":"\#(String(repeating: "x", count: 300)) CredentialInvalid"}}"#,
+    ])
+    func arkcliNonzeroLoginErrorSurfacesAuthenticationGuidance(stderr: String) async throws {
+        do {
+            _ = try await Self.runFailingArkcli(stderr: stderr)
+            Issue.record("应当抛出登录指引")
+        } catch DoubaoUsageError.cliAuthenticationRequired {
+        }
+    }
+
+    @Test
+    func arkcliNonzeroJSONErrorExtractsBackendMessage() async throws {
+        do {
+            _ = try await Self.runFailingArkcli(
+                stderr: #"{"ok":false,"error":{"type":"error","message":"temporary upstream failure"}}"#)
+            Issue.record("应当抛出命令失败")
+        } catch let DoubaoUsageError.cliFailed(code, message) {
+            #expect(code == 1)
+            #expect(message == "temporary upstream failure")
+        }
+    }
+
+    private static func runFailingArkcli(stderr: String) async throws -> ProviderUsage {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codeedge-doubao-login-\(UUID().uuidString)", isDirectory: true)
+        let executable = root.appendingPathComponent("arkcli")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try """
+        #!/bin/sh
+        cat <<'EOF' >&2
+        \(stderr)
+        EOF
+        exit 1
+        """.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        return try await DoubaoUsageFetcher.fetch(
+            credential: "", source: .command, configuredCommand: executable.path,
+            session: session(), environment: [:])
     }
 
     private static func session() -> URLSession {

@@ -1112,7 +1112,13 @@ private nonisolated struct DeepSeekByAPIKeyPayload: Decodable {
 
     struct BizData: Decodable {
         let series: [Series]?
+        let functionSeries: [Series]?
         let data: [CurrencySeries]?
+
+        private enum CodingKeys: String, CodingKey {
+            case series, data
+            case functionSeries = "function_series"
+        }
     }
 
     struct CurrencySeries: Decodable {
@@ -1322,6 +1328,14 @@ nonisolated enum DeepSeekUsageCostParser {
                 }
             }
         }
+        // Platform 的请求总数含单独上报的服务端工具调用，不增加 Token 和金额。
+        for series in amount.functionSeries ?? [] {
+            for bucket in series.buckets ?? [] where bucket.time >= startSeconds && bucket.time < endSeconds {
+                let calls = token(bucket.usage?["FUNCTION_CALL"]?.value)
+                guard calls > 0 else { continue }
+                dayRequests[dayString(Date(timeIntervalSince1970: TimeInterval(bucket.time)), calendar: calendar), default: 0] += calls
+            }
+        }
         let blocks = cost.data ?? []
         func spend(_ block: DeepSeekByAPIKeyPayload.CurrencySeries) -> Double {
             (block.series ?? []).reduce(0) { total, series in
@@ -1348,7 +1362,7 @@ nonisolated enum DeepSeekUsageCostParser {
                 modelCosts.add(value, model: series.model)
             }
         }
-        let daily = Set(dayTokens.keys).union(dayCosts.keys).sorted().map {
+        let daily = Set(dayTokens.keys).union(dayCosts.keys).union(dayRequests.keys).sorted().map {
             DeepSeekDailyUsage(
                 date: $0, totalTokens: dayTokens[$0] ?? 0,
                 cost: dayCosts[$0], requestCount: dayRequests[$0] ?? 0

@@ -64,6 +64,8 @@ nonisolated enum QoderWebSite: CaseIterable, Sendable {
         }
     }
 
+    func url(path: String) -> URL { URL(string: origin + path)! }
+
     var cookieDomains: [String] {
         switch self {
         case .international: ["qoder.com", "www.qoder.com"]
@@ -93,20 +95,43 @@ nonisolated struct QoderUsageSnapshot: Sendable, Equatable {
     let remainingCredits: Double
     let usagePercentage: Double
     let unit: String?
-    let resetsAt: Date?
+    var resetsAt: Date?
     let updatedAt: Date
+    /// Teams 成员个人额度为空时，成员可见的组织余额。
+    var organization: OrganizationBalance?
+
+    struct OrganizationBalance: Sendable, Equatable {
+        let total: Double
+        let usedPercent: Double
+        /// 接口没给已用量且已超额时为空，不显示「已用 / 总量」。
+        let displayUsed: Double?
+    }
 
     func toProviderUsage() -> ProviderUsage {
-        ProviderUsage(
+        // 有组织余额时，空的个人额度视为用尽，余额放进附加窗口，由侧边栏挑可用的显示。
+        var additional: [UsageWindow] = []
+        if let organization {
+            additional.append(UsageWindow(
+                id: "qoder-balance",
+                label: AppLocalization.text("余额", "Balance"),
+                usedFraction: min(1, max(0, organization.usedPercent / 100)),
+                resetsAt: nil,
+                detail: organization.displayUsed.map {
+                    "\(Self.formatCredits($0)) / \(Self.formatCredits(organization.total)) credits"
+                }
+            ))
+        }
+        return ProviderUsage(
             id: ProviderID(rawValue: "qoder"),
             state: .ready,
             windows: [UsageWindow(
                 id: "qoder-credits",
                 label: "Credits",
-                usedFraction: min(1, max(0, usagePercentage / 100)),
+                usedFraction: organization == nil ? min(1, max(0, usagePercentage / 100)) : 1,
                 resetsAt: resetsAt,
                 detail: "\(Self.formatCredits(usedCredits)) / \(Self.formatCredits(totalCredits)) credits"
             )],
+            additionalWindows: additional,
             balance: nil,
             plan: nil,
             updatedAt: updatedAt,
@@ -290,7 +315,26 @@ nonisolated enum QoderUsageFetcher {
         timeout: TimeInterval = 15,
         now: Date = Date()
     ) async throws -> QoderUsageSnapshot {
-        var request = URLRequest(url: site.usageURL)
+        let started = Date()
+        let data = try await requestData(
+            url: site.usageURL, cookieHeader: cookieHeader, site: site, session: session, timeout: timeout
+        )
+        let snapshot = try parseUsage(data: data, now: now)
+        // 只有成员个人额度为空（Teams）才补查组织余额，补查失败时保留成员原结果。
+        guard snapshot.totalCredits <= 0 else { return snapshot }
+        return try await addingOrganizationBalance(
+            to: snapshot, cookieHeader: cookieHeader, site: site, session: session, timeout: timeout, started: started
+        )
+    }
+
+    private static func requestData(
+        url: URL,
+        cookieHeader: String,
+        site: QoderWebSite,
+        session: URLSession,
+        timeout: TimeInterval
+    ) async throws -> Data {
+        var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = timeout
         request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
@@ -321,7 +365,120 @@ nonisolated enum QoderUsageFetcher {
         guard (200..<300).contains(http.statusCode) else {
             throw QoderUsageError.requestFailed(http.statusCode)
         }
-        return try parseUsage(data: data, now: now)
+        return data
+    }
+
+    private static func addingOrganizationBalance(
+        to member: QoderUsageSnapshot,
+        cookieHeader: String,
+        site: QoderWebSite,
+        session: URLSession,
+        timeout: TimeInterval,
+        started: Date
+    ) async throws -> QoderUsageSnapshot {
+        // 每次补查前给返回结果留 4 秒；非取消类的失败一律忽略。
+        func optionalJSON(_ path: String) async throws -> [String: Any]? {
+            guard Date().timeIntervalSince(started) <= 16 else { return nil }
+            do {
+                let data = try await requestData(
+                    url: site.url(path: path),
+                    cookieHeader: cookieHeader,
+                    site: site,
+                    session: session,
+                    timeout: min(timeout, 3)
+                )
+                return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            } catch is QoderUsageError {
+                return nil
+            }
+        }
+
+        guard let presentation = try await optionalJSON("/sash/api/v2/me/usage") else { return member }
+        guard presentation["displayMode"] as? String == "enterprise" else {
+            return organizationFromPresentation(presentation, member: member) ?? member
+        }
+
+        // 企业版只读自己的 shared_quota；organization_pool 是整个团队的池子，不能显示。
+        guard let shared = try await optionalJSON("/api/v1/me/organization-shared-usages/big_model_credits"),
+              let sharedData = try? JSONSerialization.data(withJSONObject: shared),
+              let summary = (try? JSONDecoder().decode(QuotaResponse.self, from: sharedData))?
+                  .sharedQuota?.quotaSummary,
+              let left = try? remaining(for: summary),
+              summary.limitValue > 0, left <= summary.limitValue
+        else { return member }
+        var result = member
+        result.organization = organizationBalance(total: summary.limitValue, used: summary.usedValue, remaining: left)
+        if let plan = try await optionalJSON("/api/v1/me/userplan"),
+           let refresh = planDate(plan["next_refresh_date"]) ?? planDate(plan["end_date"]) {
+            result.resetsAt = refresh
+        }
+        return result
+    }
+
+    private static func organizationFromPresentation(
+        _ root: [String: Any],
+        member: QoderUsageSnapshot
+    ) -> QoderUsageSnapshot? {
+        guard root["displayMode"] as? String == "qoder",
+              let usage = root["qoderUsage"] as? [String: Any],
+              usage["usageType"] == nil || usage["usageType"] as? String == "credits",
+              usage["userType"] as? String == "teams",
+              let package = usage["orgResourcePackage"] as? [String: Any],
+              package["available"] as? Bool != false,
+              let used = package["used"] as? Double, let total = package["cap"] as? Double,
+              used.isFinite, total.isFinite, used >= 0, total > 0
+        else { return nil }
+        var remaining: Double?
+        if let raw = package["remaining"], !(raw is NSNull) {
+            guard let value = raw as? Double, value.isFinite, value >= 0 else { return nil }
+            remaining = value
+        }
+        var result = member
+        result.organization = organizationBalance(
+            total: total,
+            used: used,
+            remaining: remaining,
+            exceeded: usage["isQuotaExceeded"] as? Bool == true
+        )
+        if let refresh = date(from: usage["refreshAt"]) ?? date(from: usage["expiresAt"]) { result.resetsAt = refresh }
+        return result
+    }
+
+    private static func organizationBalance(
+        total: Double,
+        used: Double,
+        remaining: Double?,
+        exceeded: Bool = false
+    ) -> QoderUsageSnapshot.OrganizationBalance {
+        // 剩余量为正时以剩余量为准，过期的已用/总量计数不能盖过它。
+        let percent: Double
+        if let remaining, remaining > 0 {
+            percent = (1 - remaining / total) * 100
+        } else if remaining == 0 || exceeded {
+            percent = 100
+        } else {
+            percent = used / total * 100
+        }
+        let displayUsed: Double? = remaining.map { max(0, total - $0) } ?? (exceeded ? nil : used)
+        return .init(total: total, usedPercent: min(100, max(0, percent)), displayUsed: displayUsed)
+    }
+
+    private static func date(from value: Any?) -> Date? {
+        if let text = value as? String {
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = fractional.date(from: text) { return date }
+            return ISO8601DateFormatter().date(from: text)
+        }
+        if let number = value as? Double {
+            return Date(timeIntervalSince1970: number > 10_000_000_000 ? number / 1_000 : number)
+        }
+        return nil
+    }
+
+    private static func planDate(_ value: Any?) -> Date? {
+        if let number = value as? Double, number <= 0 { return nil }
+        return date(from: value)
     }
 
     static func parseUsage(data: Data, now: Date = Date()) throws -> QoderUsageSnapshot {

@@ -13,6 +13,39 @@ struct AlibabaTokenPlanTests {
     }
 
     @Test
+    func personalSessionErrorsGiveMatchingRegionalLoginCommand() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codeedge-bl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let binary = directory.appendingPathComponent("bl")
+        func failure(_ region: AlibabaTokenPlanFetcher.Region, _ stderr: String) async throws -> String {
+            try Data("#!/bin/sh\n/bin/cat <<'EOF' >&2\n\(stderr)\nEOF\nexit 3\n".utf8).write(to: binary)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+            do {
+                _ = try await AlibabaTokenPlanFetcher.runCLI(
+                    binary: binary.path, arguments: [], environment: [:], region: region)
+                return ""
+            } catch let error as AlibabaTokenPlanFetcher.LoginRequired {
+                return error.command
+            } catch {
+                return "other"
+            }
+        }
+        let expired = #"{"error":{"code":3,"message":"expired","hint":"Run 'bl auth login --oauth' to sign in."}}"#
+        let legacy = #"{"error":{"code":3,"message":"none","hint":"Run `bl auth login --console`."}}"#
+        let unrelated = #"{"error":{"code":1,"message":"Token Plan subscription has expired."}}"#
+        #expect(try await failure(.chinaMainlandPersonal, expired) == "bl auth login --oauth")
+        #expect(try await failure(.internationalPersonal, expired)
+            == "bl auth login --oauth --console-site international")
+        #expect(try await failure(.internationalPersonal, legacy)
+            == "bl auth login --console --console-site international")
+        #expect(try await failure(.chinaMainland, expired) == "other")
+        #expect(try await failure(.international, expired) == "other")
+        #expect(try await failure(.chinaMainlandPersonal, unrelated) == "other")
+    }
+
+    @Test
     func rejectsCLIPercentagePointsInsteadOfRatios() {
         let data = Data(#"{"per5HourPercentage":25}"#.utf8)
         #expect(throws: UsageCollectionError.self) {

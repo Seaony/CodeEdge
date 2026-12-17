@@ -58,7 +58,7 @@ enum ProviderCatalog {
         item("doubao", "Doubao", "5-hour", "Weekly", .quota, [.command, .token], ["ARK_API_KEY", "VOLCENGINE_API_KEY", "DOUBAO_API_KEY"], "circle.grid.cross", 0.73),
         item("sakana", "Sakana " + letterPair, "5-hour", "Weekly", .quota, [.cookie], ["SAKANA_COOKIE"], "fish", 0.75),
         item("abacus", "Abacus " + letterPair, "Credits", "Weekly", .credits, [.cookie], [], "function", 0.77),
-        item("mistral", "Mistral", "Balance", "", .balance, [.cookie], [], "cloud.sun", 0.79),
+        item("mistral", "Mistral", "Balance", "", .balance, [.cookie, .token], ["MISTRAL_API_KEY"], "cloud.sun", 0.79),
         item("deepseek", "DeepSeek", "Balance", "", .balance, [.token, .cookie], ["DEEPSEEK_API_KEY", "DEEPSEEK_KEY"], "scope", 0.81),
         item("deepinfra", "DeepInfra", "Balance", "Balance", .balance, [.token], ["DEEPINFRA_API_KEY", "DEEPINFRA_TOKEN"], "server.rack", 0.83),
         item("codebuff", "Codebuff", "Credits", "Weekly", .credits, [.token], ["CODEBUFF_API_KEY"], "curlybraces", 0.85),

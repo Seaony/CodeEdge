@@ -507,4 +507,46 @@ struct AntigravityUsageTests {
         #expect(usage.additionalWindows.map(\.id) == ["antigravity-quota-summary-gemini-5h"])
         #expect(abs((usage.additionalWindows.first?.usedFraction ?? 0) - 0.4) < 0.0001)
     }
+
+    @Test(arguments: [("1.5.22", "usage-json"), ("1.5.21", "print")])
+    func prefersDocumentedUsageJSONOnlyForSupportedAgy(version: String, expected: String) async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "codeedge-fake-agy-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appending(path: "agy")
+        // 两种调用返回不同的分组 id，用来区分走了哪条路径。
+        try Data("""
+        #!/bin/sh
+        if [ "$1" = "--version" ]; then echo "\(version)"; exit 0; fi
+        if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+          echo '{"conversation_id":"","status":"SUCCESS","response":"x","command":{"name":"usage","data":{"description":"d","groups":[{"name":"Gemini Models","description":"g","buckets":[{"id":"usage-json","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.5,"reset_time":"2026-12-17T05:27:51Z"},{"id":"w","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.75}]}]}}}'
+          exit 0
+        fi
+        echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"print","name":"Five Hour Limit","window":"5h","remaining_fraction":0.6}]}]}}}'
+        """.utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+
+        let usage = try await AntigravityUsageFetcher.fetch(
+            environment: ["ANTIGRAVITY_CLI_PATH": script.path, "HOME": directory.path],
+            homeDirectory: directory)
+        let ids = (usage.windows + usage.additionalWindows).map(\.id)
+        #expect(ids.contains { $0.hasSuffix(expected) })
+        #expect(ids.contains { $0.hasSuffix(expected == "print" ? "usage-json" : "print") } == false)
+    }
+
+    @Test
+    func directQuotaPayloadMatchesTheCommandEnvelope() throws {
+        let groups = #"{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.6,"reset_time":"2026-12-17T05:27:51Z"}]}]}"#
+        let wrapped = try AntigravityUsageFetcher.parseCLIUsageReport(
+            data: Data(#"{"status":"SUCCESS","command":{"name":"usage","data":\#(groups)}}"#.utf8))
+        let direct = try AntigravityUsageFetcher.parseCLIUsageReport(data: Data(groups.utf8))
+        #expect(direct.additionalWindows == wrapped.additionalWindows)
+        #expect(!direct.additionalWindows.isEmpty)
+        // 带包装但状态失败的照旧拒绝。
+        #expect(throws: (any Error).self) {
+            _ = try AntigravityUsageFetcher.parseCLIUsageReport(
+                data: Data(#"{"status":"ERROR","command":{"name":"usage","data":\#(groups)}}"#.utf8))
+        }
+    }
 }

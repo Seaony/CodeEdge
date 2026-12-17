@@ -87,11 +87,16 @@ nonisolated enum AntigravityUsageFetcher {
     // agy 1.2.2 起本地端口也强制校验 CSRF Token 且不对外暴露，跳过无效轮询直接改走 print 模式。
     static let firstCSRFGatedVersion: (UInt, UInt, UInt) = (1, 2, 2)
     static let minimumPrintUsageVersion: (UInt, UInt, UInt) = (1, 1, 11)
+    static let minimumUsageJSONVersion: (UInt, UInt, UInt) = (1, 5, 22)
     private static let printUsageTimeout: TimeInterval = 60
     private static let agyVersionCache = AgyVersionCache()
 
     static func parseCLIUsageReport(data: Data, now: Date = Date()) throws -> ProviderUsage {
         let root = try object(data)
+        // 没有命令包装和状态字段时，官方结果直接就是额度对象。
+        if root["command"] == nil, root["status"] == nil {
+            return try parseQuotaSummary(data: data, now: now)
+        }
         guard clean(root["status"] as? String)?.uppercased() == "SUCCESS",
               let command = dictionary(root["command"]),
               clean(command["name"] as? String)?.lowercased() == "usage",
@@ -263,6 +268,24 @@ nonisolated enum AntigravityUsageFetcher {
     ) async throws -> ProviderUsage {
         let processes = (try? localProcesses(homeDirectory: homeDirectory)) ?? []
         var lastError: Error = AntigravityUsageError.localServiceUnavailable
+        let commandBinary = resolveCommandBinary(environment: environment)
+        let commandVersion: (UInt, UInt, UInt)? = if let commandBinary {
+            try? await agyVersion(binary: commandBinary, environment: environment)
+        } else {
+            nil
+        }
+
+        // 官方文档的 `agy usage --json`（v1.5.22+）优先，失败再退回下面的本机来源，给旧版 agy 用。
+        if let commandBinary, let commandVersion, commandVersion >= minimumUsageJSONVersion {
+            do {
+                return try await fetchUsageJSON(binary: commandBinary, environment: environment, now: now)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+            }
+        }
+
         for process in processes.filter({ $0.kind == .app }) {
             do {
                 return try await fetchLocal(process: process, now: now)
@@ -273,12 +296,6 @@ nonisolated enum AntigravityUsageFetcher {
             }
         }
 
-        let commandBinary = resolveCommandBinary(environment: environment)
-        let commandVersion: (UInt, UInt, UInt)? = if let commandBinary {
-            try? await agyVersion(binary: commandBinary, environment: environment)
-        } else {
-            nil
-        }
         let skipTokenlessCLI = commandVersion.map { $0 >= firstCSRFGatedVersion } ?? false
 
         if !skipTokenlessCLI {
@@ -1119,11 +1136,22 @@ nonisolated enum AntigravityUsageFetcher {
         }
     }
 
+    /// 官方文档的 `agy usage --json`，输出与 `-p /usage` 的报告格式一致。
+    static func fetchUsageJSON(
+        binary: String,
+        environment: [String: String],
+        now: Date = Date()
+    ) async throws -> ProviderUsage {
+        try await fetchPrintUsage(
+            binary: binary, environment: environment, now: now, timeout: 30, arguments: ["usage", "--json"])
+    }
+
     static func fetchPrintUsage(
         binary: String,
         environment: [String: String],
         now: Date = Date(),
-        timeout: TimeInterval = printUsageTimeout
+        timeout: TimeInterval = printUsageTimeout,
+        arguments: [String]? = nil
     ) async throws -> ProviderUsage {
         FetchDiagnostics.current?.beginStrategy("CLI")
         let directory = FileManager.default.temporaryDirectory
@@ -1144,7 +1172,7 @@ nonisolated enum AntigravityUsageFetcher {
         let launchEnvironment = cliChildEnvironment(from: environment, stubDirectory: directory)
         let data = try await runSubprocess(
             binary: binary,
-            arguments: ["-p", "/usage", "--output-format", "json", "--print-timeout", "\(Int(timeout))s"],
+            arguments: arguments ?? ["-p", "/usage", "--output-format", "json", "--print-timeout", "\(Int(timeout))s"],
             environment: launchEnvironment,
             workingDirectory: directory,
             timeout: timeout,

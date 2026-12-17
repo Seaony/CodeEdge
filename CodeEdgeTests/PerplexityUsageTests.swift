@@ -330,6 +330,94 @@ struct PerplexityUsageTests {
         }
     }
 
+    @Test
+    func noUBBCustomerIsDistinguishedFromOtherNotFound() async {
+        PerplexityTestURLProtocol.handler = { _ in (404, #"{"detail":{"error_code":"no_ubb_customer"}}"#) }
+        defer { PerplexityTestURLProtocol.handler = nil }
+        await #expect(throws: PerplexityUsageError.noUsageBasedBilling) {
+            try await PerplexityUsageFetcher.fetchCredits(sessionToken: "token", session: makeSession())
+        }
+        PerplexityTestURLProtocol.handler = { _ in (404, #"{"detail":{"error_code":"other"}}"#) }
+        await #expect(throws: PerplexityUsageError.requestFailed(404)) {
+            try await PerplexityUsageFetcher.fetchCredits(sessionToken: "token", session: makeSession())
+        }
+    }
+
+    @Test
+    func manualCookieForAPIOnlyAccountExplainsAndSkipsConsole() async {
+        nonisolated(unsafe) var hosts: [String] = []
+        PerplexityTestURLProtocol.handler = { request in
+            hosts.append(request.url?.host ?? "")
+            return (404, #"{"detail":{"error_code":"no_ubb_customer"}}"#)
+        }
+        defer { PerplexityTestURLProtocol.handler = nil }
+        await #expect(throws: PerplexityUsageError.apiOnlyManual) {
+            try await PerplexityUsageFetcher.fetch(
+                credential: "authjs.session-token=manual", source: .cookie, session: makeSession(), now: Self.now
+            )
+        }
+        #expect(hosts == ["www.perplexity.ai"])
+    }
+
+    @Test
+    func consoleBalancesStayPerOrganizationWithDefaultFirst() async throws {
+        nonisolated(unsafe) var requests: [URLRequest] = []
+        PerplexityTestURLProtocol.handler = { request in
+            requests.append(request)
+            let path = request.url?.path ?? ""
+            if request.value(forHTTPHeaderField: "Cookie") == "authjs.session-token=stale" { return (401, "{}") }
+            if path == "/rest/pplx-api/v2/groups" {
+                return (200, #"{"orgs":[{"api_org_id":"sandbox","display_name":"Sandbox"},{"api_org_id":"primary","display_name":"Production","is_default_org":true},{"api_org_id":"sandbox"}]}"#)
+            }
+            let balance = path.hasSuffix("/sandbox") ? "0" : "12.3456"
+            return (200, #"{"customerInfo":{"balance":\#(balance),"spend":{"total_spend":7.25}}}"#)
+        }
+        defer { PerplexityTestURLProtocol.handler = nil }
+        let usage = try await PerplexityUsageFetcher.fetchConsoleBalances(
+            cookies: [
+                .init(name: "authjs.session-token", token: "stale"),
+                .init(name: "authjs.session-token", token: "fresh"),
+            ],
+            session: makeSession(),
+            now: Self.now
+        )
+        #expect(usage.windows.isEmpty)
+        #expect(usage.details.map(\.label) == ["Production", "Sandbox"])
+        #expect(usage.details.map(\.value) == ["$12.35", "$0.00"])
+        #expect(usage.balance == nil)
+        #expect(requests.allSatisfy { $0.url?.host == "console.perplexity.ai" })
+        #expect(requests.last?.value(forHTTPHeaderField: "Origin") == "https://console.perplexity.ai")
+    }
+
+    @Test
+    func consoleRejectsTooManyOrganizationsAndUnsafeIDs() async {
+        let many = (1...25).map { #"{"api_org_id":"org-\#($0)"}"# }.joined(separator: ",")
+        PerplexityTestURLProtocol.handler = { _ in (200, "{\"orgs\":[\(many)]}") }
+        defer { PerplexityTestURLProtocol.handler = nil }
+        let cookie = PerplexityUsageFetcher.CookieOverride(name: "authjs.session-token", token: "fresh")
+        await #expect(throws: PerplexityUsageError.tooManyOrganizations) {
+            try await PerplexityUsageFetcher.fetchConsoleBalances(cookies: [cookie], session: makeSession())
+        }
+        PerplexityTestURLProtocol.handler = { _ in (200, #"{"orgs":[{"api_org_id":"../admin"}]}"#) }
+        await #expect(throws: PerplexityUsageError.unreadableResponse) {
+            try await PerplexityUsageFetcher.fetchConsoleBalances(cookies: [cookie], session: makeSession())
+        }
+    }
+
+    @Test
+    func consoleCookiesExcludeHostOnlyConsumerSessions() throws {
+        func cookie(_ domain: String, _ value: String) throws -> HTTPCookie {
+            try #require(HTTPCookie(properties: [
+                .domain: domain, .path: "/", .name: "authjs.session-token", .value: value,
+            ]))
+        }
+        #expect(PerplexityUsageFetcher.consoleSessionCookie(from: [try cookie("www.perplexity.ai", "consumer")]) == nil)
+        #expect(PerplexityUsageFetcher.consoleSessionCookie(
+            from: [try cookie("www.perplexity.ai", "consumer"), try cookie("console.perplexity.ai", "console")]
+        )?.token == "console")
+        #expect(PerplexityUsageFetcher.consoleSessionCookie(from: [try cookie(".perplexity.ai", "parent")])?.token == "parent")
+    }
+
     private func parse(
         balance: Double = 0,
         purchasedField: Double = 0,

@@ -24,6 +24,7 @@ nonisolated enum CopilotUsageFetcher {
         var quotaID: String
         var hasPercentRemaining: Bool
         var unlimited: Bool
+        var hasOverage = false
         private var decodedEntitlement: Bool
         private var decodedRemaining: Bool
 
@@ -34,10 +35,16 @@ nonisolated enum CopilotUsageFetcher {
             return decodedEntitlement && decodedRemaining && entitlement == 0 && remaining == 0
         }
         var usable: Bool { !unlimited && !placeholder && hasPercentRemaining }
+        // token 计费席位有超额却报 0 用量、满额度，数据自相矛盾，不能当作没用过。
+        var hasContradictoryZeroUsage: Bool {
+            hasOverage && creditsUsed == 0 && hasPercentRemaining && percentRemaining == 100
+                && entitlement > 0 && remaining == entitlement
+        }
 
         enum CodingKeys: String, CodingKey {
             case entitlement, remaining, unlimited
             case creditsUsed = "credits_used"
+            case overageCount = "overage_count"
             case percentRemaining = "percent_remaining"
             case quotaID = "quota_id"
         }
@@ -51,6 +58,7 @@ nonisolated enum CopilotUsageFetcher {
             decodedEntitlement = entitlement != nil
             decodedRemaining = remaining != nil
             creditsUsed = Self.number(values, .creditsUsed)
+            hasOverage = (Self.number(values, .overageCount) ?? 0) > 0
             unlimited = (try? values.decodeIfPresent(Bool.self, forKey: .unlimited)) ?? false
             quotaID = (try? values.decodeIfPresent(String.self, forKey: .quotaID)) ?? ""
             if unlimited {
@@ -251,8 +259,10 @@ nonisolated enum CopilotUsageFetcher {
         // 订阅结束的账号接口照常返回，但没有额度，直接说明原因，免得显示成“无法识别”。
         if response.accessTypeSKU == "subscription_ended" { throw CopilotUsageError.subscriptionEnded }
         let reset = resetDate(response.reset)
+        let premiumUnavailable = response.tokenBasedBilling
+            && response.quotas.premium?.hasContradictoryZeroUsage == true
         var windows: [UsageWindow] = []
-        if let premium = response.quotas.premium, premium.usable {
+        if let premium = response.quotas.premium, premium.usable, !premiumUnavailable {
             windows.append(window(id: "copilot-premium", label: "Premium", quota: premium, reset: reset))
         }
         if let chat = response.quotas.chat, chat.usable {
@@ -263,7 +273,12 @@ nonisolated enum CopilotUsageFetcher {
             throw UsageCollectionError.unreadableResponse
         }
         var details: [UsageDetail] = []
-        if let credits = response.quotas.premium?.creditsUsed ?? response.quotas.chat?.creditsUsed,
+        if premiumUnavailable {
+            details.append(UsageDetail(
+                id: "copilot-status", label: AppLocalization.text("状态", "Status"),
+                value: AppLocalization.text("不可用", "Unavailable")
+            ))
+        } else if let credits = response.quotas.premium?.creditsUsed ?? response.quotas.chat?.creditsUsed,
            response.tokenBasedBilling || hasUnlimited || credits > 0 {
             details.append(UsageDetail(
                 id: "credits-used", label: AppLocalization.text("已用 Credits", "Credits used"),

@@ -339,8 +339,10 @@ nonisolated enum ClaudeCLIUsageFetcher {
         let modelLabel = modelLabels.first { extractPercent(label: $0, context: context) != nil }
         let modelLeft = modelLabel.flatMap { extractPercent(label: $0, context: context) }
         let scoped = scopedWeekly(context)
+        let providerCost = spendCap(in: panel)
         // 只有周额度的套餐没有会话行；有会话标签却没有数值时说明面板不完整，仍按失败处理。
-        if sessionLeft == nil,
+        // 只有 Usage credits 花费行的面板同样是完整面板。
+        if sessionLeft == nil, providerCost == nil,
            hasSessionLabel(context) || (weeklyLeft == nil && modelLeft == nil && scoped.isEmpty) {
             throw ClaudeCLIUsageError.parseFailed("Missing Current session.")
         }
@@ -364,7 +366,7 @@ nonisolated enum ClaudeCLIUsageFetcher {
             accountEmail: firstMatch(#"(?i)(?:Account|Email):\s+([^\s@]+@[^\s@]+)"#, in: identityText),
             organization: firstMatch(#"(?i)(?:Org|Organization):\s*([^\r\n]+)"#, in: identityText),
             loginMethod: firstMatch(#"(?i)Login\s+method:\s*([^\r\n]+)"#, in: identityText),
-            providerCost: spendCap(in: panel)
+            providerCost: providerCost
         )
     }
 
@@ -424,6 +426,18 @@ nonisolated enum ClaudeCLIUsageFetcher {
                 reset: scoped.resetDescription ?? snapshot.weeklyResetDescription,
                 expectedWindow: 7 * 24 * 60 * 60
             )
+        }
+        // 只有 Usage credits 的面板没有任何额度窗口，用月度消费上限顶上，与网页和 OAuth 路径一致。
+        if windows.isEmpty, additional.isEmpty, let cost = snapshot.providerCost, cost.limit > 0 {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+            windows = [UsageWindow(
+                id: "claude-spend-limit",
+                label: "Spend limit",
+                usedFraction: cost.used / cost.limit,
+                resetsAt: calendar.dateInterval(of: .month, for: now)?.end,
+                detail: String(format: "$%.2f / $%.2f", cost.used, cost.limit)
+            )]
         }
         return ProviderUsage(
             id: ProviderID(rawValue: "claude"),
@@ -652,6 +666,12 @@ nonisolated enum ClaudeCLIUsageFetcher {
            normalized[range.upperBound...].range(of: #"[0-9]{1,3}(?:\.[0-9]+)?%"#, options: .regularExpression) != nil {
             return true
         }
+        // 只有 Usage credits 的面板：花费标题之后出现百分比就算采集完成。
+        let compact = context.lines.joined().lowercased().filter { !$0.isWhitespace }
+        if let credits = compact.range(of: "usagecredits", options: .backwards),
+           compact[credits.upperBound...].range(of: #"[0-9]{1,3}(?:\.[0-9]+)?%"#, options: .regularExpression) != nil {
+            return true
+        }
         return false
     }
 
@@ -758,14 +778,23 @@ nonisolated enum ClaudeCLIUsageFetcher {
         return !normalized.contains("currentsession") && !normalized.contains("currentweek")
     }
 
+    // 取最新一屏用量面板：以 "Settings … Usage" 导航行分屏，/status 等尾部屏幕和更早的旧画面都不能顶替它。
     private static func latestUsagePanel(_ text: String) -> String? {
-        guard let settings = text.range(of: "Settings:", options: [.caseInsensitive, .backwards]) else { return nil }
-        let tail = String(text[settings.lowerBound...])
-        let lower = tail.lowercased()
-        guard lower.contains("usage") else { return nil }
-        let hasQuota = lower.contains("%")
-            && ["used", "left", "remaining", "available"].contains(where: lower.contains)
-        return hasQuota || lower.contains("loading usage") ? tail : nil
+        let lines = text.components(separatedBy: .newlines)
+        var end = lines.endIndex
+        for start in lines.indices.reversed() {
+            let header = normalizeLabel(lines[start])
+            guard header.hasPrefix("settings"), header.contains("usage") else { continue }
+            let panel = lines[start..<end].joined(separator: "\n")
+            let normalized = normalizeLabel(panel)
+            let isUsagePanel = ["currentsession", "currentweek", "usagecredits", "loadingusage", "nousagedata",
+                                "failedtoloadusagedata"].contains(where: normalized.contains)
+                || isSubscriptionNoticeOnly(panel)
+                || lines[start..<end].contains { editDistance(normalizeLabel($0), "currentsession") <= 1 }
+            if isUsagePanel { return panel }
+            end = start
+        }
+        return nil
     }
 
     private static func extractPercent(label: String, context: LabelContext) -> Int? {

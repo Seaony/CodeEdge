@@ -615,6 +615,42 @@ struct LocalDailyUsageScannerTests {
         #expect(sqlite3_exec(database, "INSERT INTO logs VALUES (1, \(Int64(now.timeIntervalSince1970)), '\(escaped)')", nil, nil, nil) == SQLITE_OK)
     }
 
+    @Test(arguments: [false, true])
+    func sharedClaudeAndVertexRequestCountsOnce(vertexLast: Bool) async throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date()
+        let claude = claudeEntry(model: "claude-sonnet-4-6", input: 100, output: 10, now: now, provider: "claude")
+        let vertex = claudeEntry(model: "claude-sonnet-4-6", input: 200, output: 20, now: now, provider: "vertex")
+        try writeLines(vertexLast ? [claude, vertex] : [vertex, claude], to: home.appending(path: ".claude/projects/sample/usage.jsonl"))
+
+        let scanner = LocalDailyUsageScanner(cacheDirectory: home.appending(path: "cache"))
+        let claudeUsage = await scan(scanner, provider: "claude", home: home, now: now)
+        let vertexUsage = await scan(scanner, provider: "vertexai", home: home, now: now)
+        // 同一请求只算一次，归属最后一条完整记录所在的提供方。
+        #expect(claudeUsage?.today?.tokens ?? 0 == (vertexLast ? 0 : 110))
+        #expect(vertexUsage?.today?.tokens ?? 0 == (vertexLast ? 220 : 0))
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func completeStreamingRowWinsRegardlessOfLineOrder(finalVertex: Bool, finalLast: Bool) async throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date()
+        var partial = claudeEntry(model: "claude-sonnet-4-6", input: 900, output: 0, now: now, provider: finalVertex ? "claude" : "vertex")
+        var message = partial["message"] as! [String: Any]
+        message["stop_reason"] = NSNull()
+        partial["message"] = message
+        let final = claudeEntry(model: "claude-sonnet-4-6", input: 20, output: 2, now: now, provider: finalVertex ? "vertex" : "claude")
+        try writeLines(finalLast ? [partial, final] : [final, partial], to: home.appending(path: ".claude/projects/sample/usage.jsonl"))
+
+        let scanner = LocalDailyUsageScanner(cacheDirectory: home.appending(path: "cache"))
+        let claudeUsage = await scan(scanner, provider: "claude", home: home, now: now)
+        let vertexUsage = await scan(scanner, provider: "vertexai", home: home, now: now)
+        #expect(claudeUsage?.today?.tokens ?? 0 == (finalVertex ? 0 : 22))
+        #expect(vertexUsage?.today?.tokens ?? 0 == (finalVertex ? 22 : 0))
+    }
+
     private func temporaryHome() throws -> URL {
         let home = FileManager.default.temporaryDirectory.appending(path: "codeedge-scanner-\(UUID().uuidString)")
         for path in [".claude/projects/sample", ".codex/sessions"] {

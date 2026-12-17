@@ -215,9 +215,43 @@ nonisolated enum UsageParser {
             balance: nil,
             plan: nil,
             providerCost: providerCost,
+            // 产品占比归属合并的 seven_day 窗口；只有 OAuth 应用周额度兜底时不借用它。
+            details: sevenDay == nil ? [] : claudeProductBreakdown(response["seven_day_breakdown"]),
             updatedAt: Date(),
             message: nil
         )
+    }
+
+    /// 每周用量按产品的占比（不是额度）：各项之和约为 100，任一行异常就整体丢弃。
+    private static func claudeProductBreakdown(_ value: Any?) -> [UsageDetail] {
+        guard let rows = (value as? [String: Any])?["rows"] as? [Any] else { return [] }
+        var products: [(key: String, name: String, share: Double)] = []
+        for case let row as [String: Any] in rows {
+            // 占比必须是数字本身，字符串和布尔值都算异常。
+            guard let key = (row["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !key.isEmpty,
+                  let number = row["percent"] as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite,
+                  (0...100).contains(number.doubleValue)
+            else { return [] }
+            let name = (row["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            products.append((key, name?.isEmpty == false ? name! : key, number.doubleValue))
+        }
+        guard products.count == rows.count,
+              Set(products.map(\.key)).count == products.count,
+              abs(products.reduce(0) { $0 + $1.share } - 100) <= 2
+        else { return [] }
+        // sorted 稳定，占比相同的保持接口顺序。
+        return products.filter { $0.share > 0 }
+            .sorted { $0.share > $1.share }
+            .map { product in
+                UsageDetail(
+                    id: "claude.product.\(product.key)",
+                    label: AppLocalization.text("\(product.name) 本周占比", "\(product.name) weekly share"),
+                    value: String(format: "%g%%", product.share)
+                )
+            }
     }
 
     private static func parseGemini(_ root: Any, descriptor: ProviderDescriptor) -> ProviderUsage? {

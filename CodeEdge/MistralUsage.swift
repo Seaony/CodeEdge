@@ -5,8 +5,19 @@ nonisolated enum MistralUsageError: LocalizedError, Equatable {
     case missingCookie
     case invalidCookie
     case invalidCredentials
+    case invalidAPIKey
     case apiError(String)
+    case httpStatus(Int)
     case parseFailed(String)
+
+    /// 账单接口 404、410、5xx 或解析失败时，同会话的额度和余额仍可展示；认证和限流类错误照常抛出。
+    var allowsPartialBilling: Bool {
+        switch self {
+        case .httpStatus(404), .httpStatus(410), .parseFailed: true
+        case let .httpStatus(status): (500...599).contains(status)
+        default: false
+        }
+    }
 
     var errorDescription: String? {
         switch self {
@@ -25,8 +36,15 @@ nonisolated enum MistralUsageError: LocalizedError, Equatable {
                 "Mistral 会话无效或已过期，请重新登录",
                 "The Mistral session is invalid or expired. Sign in again."
             )
+        case .invalidAPIKey:
+            AppLocalization.text(
+                "Mistral API Key 缺失、格式不对或被拒绝，请确认它有 see_org_inference_usage 权限",
+                "The Mistral API key is missing, malformed or rejected. Check that it grants see_org_inference_usage."
+            )
         case let .apiError(message):
             AppLocalization.text("Mistral 接口错误：\(message)", "Mistral API error: \(message)")
+        case let .httpStatus(status):
+            AppLocalization.text("Mistral 接口错误：HTTP \(status)", "Mistral API error: HTTP \(status)")
         case let .parseFailed(message):
             AppLocalization.text("无法解析 Mistral 账单：\(message)", "Failed to parse Mistral billing: \(message)")
         }
@@ -105,8 +123,11 @@ nonisolated struct MistralUsageSnapshot: Sendable, Equatable {
     let startDate: Date?
     let endDate: Date?
     let updatedAt: Date
+    /// 账单接口不可用时只剩额度和余额，花费与 Token 未知，不能当成 0。
+    var billingUnavailable = false
 
     func toProviderUsage() -> ProviderUsage {
+        if billingUnavailable { return partialProviderUsage() }
         let todayKey = MistralUsageFetcher.utcDayFormatter.string(from: updatedAt)
         let todayBucket = daily.first { $0.day == todayKey }
         guard let totalTokens = MistralTokenMath.total(totalInputTokens, totalCachedTokens, totalOutputTokens) else {
@@ -165,6 +186,38 @@ nonisolated struct MistralUsageSnapshot: Sendable, Equatable {
     }
 }
 
+extension MistralUsageSnapshot {
+    fileprivate func partialProviderUsage() -> ProviderUsage {
+        var windows: [UsageWindow] = []
+        if let vibeUsage {
+            windows.append(UsageWindow(
+                id: "mistral-monthly-plan",
+                label: AppLocalization.text("月度套餐", "Monthly Plan"),
+                usedFraction: vibeUsage.usedPercent / 100,
+                resetsAt: vibeUsage.resetsAt,
+                detail: nil
+            ))
+        }
+        let balance = credits.map { MistralUsageFetcher.currency($0.availableAmount, code: $0.currency) }
+        return ProviderUsage(
+            id: ProviderID(rawValue: "mistral"),
+            state: .ready,
+            windows: windows,
+            balance: balance,
+            plan: nil,
+            today: nil,
+            last30Days: nil,
+            details: balance.map { [UsageDetail(
+                id: "mistral-balance",
+                label: AppLocalization.text("余额", "Balance"),
+                value: $0
+            )] } ?? [],
+            updatedAt: updatedAt,
+            message: nil
+        )
+    }
+}
+
 nonisolated enum MistralUsageFetcher {
     typealias CacheUpdate = @Sendable (String?) async -> Void
 
@@ -205,7 +258,9 @@ nonisolated enum MistralUsageFetcher {
     ) async throws -> ProviderUsage {
         let candidates: [CookieSession]
         switch source {
-        case .cookie, .token:
+        case .token:
+            return try await fetchAPIBudget(apiKey: credential, session: session, now: now, timeout: min(timeout, 4))
+        case .cookie:
             guard let normalized = normalizedCookie(credential) else { throw MistralUsageError.invalidCookie }
             candidates = [CookieSession(cookieHeader: normalized, sourceLabel: nil)]
         case .automatic, .account:
@@ -268,13 +323,25 @@ nonisolated enum MistralUsageFetcher {
     ) async throws -> MistralUsageSnapshot {
         let deadline = Date().addingTimeInterval(timeout)
         let csrf = cookiePairs(cookieHeader).first { $0.name == "csrftoken" }?.value
-        let primary = try await fetchUsage(
-            cookieHeader: cookieHeader,
-            csrfToken: csrf,
-            session: session,
-            now: now,
-            timeout: timeout
-        )
+        let primary: MistralUsageSnapshot
+        do {
+            primary = try await fetchUsage(
+                cookieHeader: cookieHeader,
+                csrfToken: csrf,
+                session: session,
+                now: now,
+                timeout: timeout
+            )
+        } catch let error as MistralUsageError where error.allowsPartialBilling {
+            return try await fetchPartialSnapshot(
+                cookieHeader: cookieHeader,
+                csrf: csrf,
+                session: session,
+                now: now,
+                deadline: deadline,
+                billingError: error
+            )
+        }
         let vibe: MistralVibeUsage?
         var remaining = deadline.timeIntervalSinceNow
         if let csrf, remaining > 0 {
@@ -310,6 +377,183 @@ nonisolated enum MistralUsageFetcher {
             startDate: primary.startDate,
             endDate: primary.endDate,
             updatedAt: primary.updatedAt
+        )
+    }
+
+    /// 账单不可用时用同一会话补额度和余额；两者都拿不到就抛出原始账单错误。
+    private static func fetchPartialSnapshot(
+        cookieHeader: String,
+        csrf: String?,
+        session: URLSession,
+        now: Date,
+        deadline: Date,
+        billingError: MistralUsageError
+    ) async throws -> MistralUsageSnapshot {
+        var credits: MistralCredits?
+        let creditTimeout = min(deadline.timeIntervalSinceNow, 4)
+        if creditTimeout > 0 {
+            do {
+                credits = try await fetchCredits(
+                    cookieHeader: cookieHeader,
+                    csrfToken: csrf,
+                    session: session,
+                    timeout: creditTimeout
+                )
+            } catch MistralUsageError.invalidCredentials {
+                // 会话已失效要交给上层换浏览器会话重试，不能被账单错误盖住。
+                throw MistralUsageError.invalidCredentials
+            } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                    throw CancellationError()
+                }
+            }
+        }
+        // 管理后台没有任何可用数据时，不再请求另一个域名的控制台。
+        var vibe: MistralVibeUsage?
+        if credits != nil, let csrf, deadline.timeIntervalSinceNow > 0 {
+            vibe = try await fetchOptionalVibeUsage(
+                csrfToken: csrf,
+                cookieHeader: cookieHeader,
+                session: session,
+                timeout: min(deadline.timeIntervalSinceNow, 4)
+            )
+        }
+        guard credits != nil || vibe != nil else { throw billingError }
+        return MistralUsageSnapshot(
+            totalCost: 0,
+            currency: "XXX",
+            currencySymbol: "¤",
+            totalInputTokens: 0,
+            totalOutputTokens: 0,
+            totalCachedTokens: 0,
+            modelCount: 0,
+            daily: [],
+            credits: credits,
+            vibeUsage: vibe,
+            startDate: nil,
+            endDate: nil,
+            updatedAt: now,
+            billingUnavailable: true
+        )
+    }
+
+    /// Cookie 存在主凭据位，API Key 存在独立的 api-key 位；两种来源互不读取对方的存储。
+    static func credential(source: ProviderSource, cookie: String, apiKey: String, environment: String) -> String {
+        source == .token ? (apiKey.isEmpty ? environment : apiKey) : cookie
+    }
+
+    static let budgetURL = URL(string: "https://api.mistral.ai/v1/billing/budget")!
+
+    /// API 模式：用 x-api-key 读官方预算接口，拿 API 和 Vibe 额度，不需要浏览器 Cookie。
+    static func fetchAPIBudget(
+        apiKey: String,
+        session: URLSession,
+        now: Date = Date(),
+        timeout: TimeInterval = 4
+    ) async throws -> ProviderUsage {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, key.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw MistralUsageError.invalidAPIKey
+        }
+        var request = URLRequest(url: budgetURL)
+        request.httpMethod = "GET"
+        request.timeoutInterval = timeout
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(key, forHTTPHeaderField: "x-api-key")
+        let (data, response) = try await FetchDiagnostics.data(for: request, session: session)
+        guard let http = response as? HTTPURLResponse else { throw MistralUsageError.apiError("Invalid response") }
+        switch http.statusCode {
+        case 200: break
+        case 401, 403: throw MistralUsageError.invalidAPIKey
+        default: throw MistralUsageError.httpStatus(http.statusCode)
+        }
+        let budgets = try parseBudgets(data: data)
+        var windows: [UsageWindow] = []
+        if let api = budgets.api {
+            windows.append(budgetWindow(api, id: "mistral-api-budget", label: AppLocalization.text("API 额度", "API allowance")))
+        }
+        if let vibe = budgets.vibe {
+            windows.append(budgetWindow(vibe, id: "mistral-monthly-plan", label: AppLocalization.text("月度套餐", "Monthly Plan")))
+        }
+        return ProviderUsage(
+            id: ProviderID(rawValue: "mistral"),
+            state: .ready,
+            windows: windows,
+            balance: nil,
+            plan: nil,
+            today: nil,
+            last30Days: nil,
+            details: [],
+            updatedAt: now,
+            message: nil
+        )
+    }
+
+    struct Budget: Equatable {
+        let usagePercentage: Double
+        let limit: Double
+        let currency: String
+        let resetsAt: Date?
+    }
+
+    static func parseBudgets(data: Data) throws -> (api: Budget?, vibe: Budget?) {
+        struct Raw: Decodable {
+            let usagePercentage: Double
+            let initialBudget: Double
+            let currency: String
+            let resetAt: String?
+            enum CodingKeys: String, CodingKey {
+                case usagePercentage = "usage_percentage"
+                case initialBudget = "initial_budget"
+                case currency
+                case resetAt = "reset_at"
+            }
+        }
+        struct Response: Decodable {
+            let api: Raw?
+            let vibe: Raw?
+            enum CodingKeys: String, CodingKey { case api = "api_budget", vibe = "vibe_budget" }
+            init(from decoder: any Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                api = try? container.decode(Raw.self, forKey: .api)
+                vibe = try? container.decode(Raw.self, forKey: .vibe)
+            }
+        }
+        func validated(_ raw: Raw?) -> Budget? {
+            guard let raw else { return nil }
+            let currency = raw.currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard raw.usagePercentage.isFinite, raw.usagePercentage >= 0,
+                  raw.initialBudget.isFinite, raw.initialBudget > 0, !currency.isEmpty,
+                  (raw.initialBudget * raw.usagePercentage / 100).isFinite
+            else { return nil }
+            return Budget(
+                usagePercentage: raw.usagePercentage,
+                limit: raw.initialBudget,
+                currency: currency,
+                resetsAt: raw.resetAt.flatMap(parseDate)
+            )
+        }
+        guard let response = try? JSONDecoder().decode(Response.self, from: data) else {
+            throw MistralUsageError.parseFailed("Missing budget")
+        }
+        let budgets = (api: validated(response.api), vibe: validated(response.vibe))
+        guard budgets.api != nil || budgets.vibe != nil else { throw MistralUsageError.parseFailed("Missing budget") }
+        return budgets
+    }
+
+    private static func budgetWindow(_ budget: Budget, id: String, label: String) -> UsageWindow {
+        let used = budget.limit * budget.usagePercentage / 100
+        let remaining = max(budget.limit - used, 0)
+        return UsageWindow(
+            id: id,
+            label: label,
+            usedFraction: budget.usagePercentage / 100,
+            resetsAt: budget.resetsAt,
+            detail: AppLocalization.text(
+                "\(currency(used, code: budget.currency)) / \(currency(budget.limit, code: budget.currency))，剩余 \(currency(remaining, code: budget.currency))",
+                "\(currency(used, code: budget.currency)) / \(currency(budget.limit, code: budget.currency)) · \(currency(remaining, code: budget.currency)) left"
+            )
         )
     }
 
@@ -424,6 +668,16 @@ nonisolated enum MistralUsageFetcher {
             response = try JSONDecoder().decode(BillingResponse.self, from: data)
         } catch {
             throw MistralUsageError.parseFailed(error.localizedDescription)
+        }
+        // 无关的 200 JSON 不能当成花费为 0
+        let hasUsageModels = [
+            response.completion?.models, response.chat?.models, response.vibeCode?.completion?.models,
+            response.ocr?.models, response.connectors?.models, response.audio?.models,
+            response.librariesAPI?.pages?.models, response.librariesAPI?.tokens?.models,
+        ].contains { $0 != nil }
+            || response.fineTuning?.training != nil || response.fineTuning?.storage != nil
+        guard hasUsageModels || (response.startDate != nil && response.endDate != nil && response.prices != nil) else {
+            throw MistralUsageError.parseFailed(AppLocalization.text("暂无详细用量", "Detailed usage unavailable."))
         }
         let prices = priceIndex(response.prices ?? [])
         var totalCost = 0.0
@@ -612,7 +866,7 @@ nonisolated enum MistralUsageFetcher {
         case 401, 403: throw MistralUsageError.invalidCredentials
         // 跳到登录流程说明会话已失效，按 401 处理，自动模式会清掉缓存换浏览器会话重试
         case 300...399 where isLoginRedirect(http): throw MistralUsageError.invalidCredentials
-        default: throw MistralUsageError.apiError("HTTP \(http.statusCode)")
+        default: throw MistralUsageError.httpStatus(http.statusCode)
         }
     }
 

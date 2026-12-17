@@ -40,6 +40,13 @@ nonisolated enum KiroUsageError: LocalizedError, Equatable {
     }
 }
 
+nonisolated struct KiroBonusGrant: Sendable, Equatable {
+    let source: String
+    let used: Double
+    let total: Double
+    let expiresAt: Date?
+}
+
 nonisolated struct KiroUsageLimits: Sendable, Equatable {
     let planLimit: Double
     let planUsed: Double
@@ -51,6 +58,7 @@ nonisolated struct KiroUsageLimits: Sendable, Equatable {
     let currencyCode: String
     let resetsAt: Date
     let hasUnseparatedBonus: Bool
+    var bonuses: [KiroBonusGrant] = []
 
     var overageChargeLimit: Double? {
         guard let overageCap, let overageRate, overageCap > 0, overageRate > 0 else { return nil }
@@ -152,7 +160,16 @@ nonisolated enum KiroUsageFetcher {
         let nextDateReset: Double?
         let bonuses: [BonusEntry]?
 
-        struct BonusEntry: Decodable {}
+        struct BonusEntry: Decodable {
+            let displayName: String?
+            let description: String?
+            let bonusCode: String?
+            let currentUsage: Double?
+            let currentUsageWithPrecision: Double?
+            let usageLimit: Double?
+            let usageLimitWithPrecision: Double?
+            let expiresAt: Double?
+        }
     }
 
     private struct OverageConfiguration: Decodable {
@@ -466,6 +483,18 @@ nonisolated enum KiroUsageFetcher {
         }
         let planUsed = totalUsed - overageUsed
         let hasBonus = !(credit.bonuses ?? []).isEmpty
+        // 按来源保留每一笔奖励；金额缺失或不合理的条目直接跳过，仍由 CLI 的奖励汇总兜底。
+        let bonuses = (credit.bonuses ?? []).compactMap { bonus -> KiroBonusGrant? in
+            guard let used = bonus.currentUsageWithPrecision ?? bonus.currentUsage,
+                  let total = bonus.usageLimitWithPrecision ?? bonus.usageLimit,
+                  used.isFinite, used >= 0, total.isFinite, total > 0
+            else { return nil }
+            let source = [bonus.displayName, bonus.bonusCode, bonus.description]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? "Bonus"
+            let expiresAt = bonus.expiresAt.flatMap { resetRange.contains($0) ? Date(timeIntervalSince1970: $0) : nil }
+            return KiroBonusGrant(source: source, used: used, total: total, expiresAt: expiresAt)
+        }
         guard hasBonus || planUsed <= planLimit else {
             throw KiroUsageError.parseFailed("plan usage exceeds plan limit")
         }
@@ -498,7 +527,8 @@ nonisolated enum KiroUsageFetcher {
             overageRate: credit.overageRate.flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
             currencyCode: credit.currency ?? "USD",
             resetsAt: Date(timeIntervalSince1970: resetValue),
-            hasUnseparatedBonus: hasBonus
+            hasUnseparatedBonus: hasBonus,
+            bonuses: bonuses
         )
     }
 
@@ -535,7 +565,31 @@ nonisolated enum KiroUsageFetcher {
             ))
         }
 
-        if let used = report.bonusCreditsUsed,
+        var bonusDetails: [UsageDetail] = []
+        if let limits, !limits.bonuses.isEmpty {
+            // 接口按来源给出奖励时，窗口取第一笔未过期的，每一笔另列明细。
+            let activeIndex = limits.bonuses.firstIndex { $0.expiresAt.map { $0 > now } ?? true }
+            if let activeIndex {
+                let grant = limits.bonuses[activeIndex]
+                windows.append(UsageWindow(
+                    id: "kiro-bonus",
+                    label: AppLocalization.text("奖励额度", "Bonus"),
+                    usedFraction: min(1, grant.used / grant.total),
+                    resetsAt: grant.expiresAt,
+                    detail: AppLocalization.text(
+                        "剩余 \(formatCredits(max(0, grant.total - grant.used))) / \(formatCredits(grant.total)) 奖励 Credits",
+                        "\(formatCredits(max(0, grant.total - grant.used))) of \(formatCredits(grant.total)) bonus credits left"
+                    )
+                ))
+            }
+            bonusDetails = limits.bonuses.enumerated().map { index, grant in
+                UsageDetail(
+                    id: "kiro-bonus-\(index)",
+                    label: grant.source,
+                    value: bonusGrantSummary(grant, now: now)
+                )
+            }
+        } else if let used = report.bonusCreditsUsed,
            let total = report.bonusCreditsTotal,
            total > 0 {
             let expiry = report.bonusExpiryDays.flatMap { calendar.date(byAdding: .day, value: $0, to: now) }
@@ -573,6 +627,7 @@ nonisolated enum KiroUsageFetcher {
                 value: formatCredits(report.creditsUsed)
             ))
         }
+        details.append(contentsOf: bonusDetails)
         let overagesEnabled: Bool
         if let limits, let enabled = limits.overageEnabled {
             overagesEnabled = enabled && limits.overageCap != nil
@@ -630,6 +685,36 @@ nonisolated enum KiroUsageFetcher {
             updatedAt: now,
             message: nil
         )
+    }
+
+    private static func bonusGrantSummary(_ grant: KiroBonusGrant, now: Date) -> String {
+        let remaining = max(0, grant.total - grant.used)
+        var parts = [AppLocalization.text(
+            "剩余 \(formatCredits(remaining)) / \(formatCredits(grant.total))",
+            "\(formatCredits(remaining)) of \(formatCredits(grant.total))"
+        )]
+        guard let expiry = grant.expiresAt else { return parts[0] }
+        let seconds = expiry.timeIntervalSince(now)
+        guard seconds > 0 else {
+            parts.append(AppLocalization.text("已过期", "Expired"))
+            return parts.joined(separator: " · ")
+        }
+        let days = Int(seconds / 86400)
+        let hours = max(1, Int(seconds / 3600))
+        parts.append(days >= 1
+            ? AppLocalization.text("\(days) 天后到期", "expires in \(days)d")
+            : AppLocalization.text("\(hours) 小时后到期", "expires in \(hours)h"))
+        // 剩余额度按到期前剩余天数摊开，只是粗略的每日消耗速度。
+        if seconds >= 1 {
+            let daily = remaining / (seconds / 86400)
+            if daily.isFinite {
+                parts.append(AppLocalization.text(
+                    "约 \(formatCredits(daily)) Credits/天",
+                    "≈ \(formatCredits(daily)) credits/day"
+                ))
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 
     static func displayPlanName(_ raw: String) -> String {
@@ -757,9 +842,14 @@ nonisolated enum KiroUsageFetcher {
         }
         defer { sqlite3_close(database) }
         sqlite3_busy_timeout(database, 250)
-        let tokenJSON = try queryValue(
+        // 社交登录只有 social 令牌，没有 odic 令牌时回退读它。
+        let tokenJSON = try queryOptionalValue(
             database: database,
             sql: "SELECT value FROM auth_kv WHERE key = 'kirocli:odic:token'",
+            field: "token"
+        ) ?? queryValue(
+            database: database,
+            sql: "SELECT value FROM auth_kv WHERE key = 'kirocli:social:token'",
             field: "token"
         )
         guard let accessToken = jsonString(tokenJSON, key: "access_token") else {
@@ -1095,12 +1185,52 @@ nonisolated enum KiroUsageFetcher {
         return (name, newFormat, false)
     }
 
+    // 带名字的奖励（如 kiroween2026: 1/4000 credits used）全部累加，到期天数取最早的；月度套餐额度不在这里。
     private static func parseBonus(_ text: String) -> (used: Double?, total: Double?, expiryDays: Int?) {
-        let match = firstMatch(in: text, pattern: #"Bonus credits:\s*(\d+\.?\d*)/(\d+)"#)
-        let used = match.flatMap { capture($0, index: 1, in: text) }.flatMap(Double.init)
-        let total = match.flatMap { capture($0, index: 2, in: text) }.flatMap(Double.init)
-        let days = firstCapture(in: text, pattern: #"expires in (\d+) days?"#).flatMap(Int.init)
-        return (used, total, days)
+        let headerPattern = #/(?:🎁\h*)?Bonus credits:?/#.ignoresCase()
+        let grantPattern = #/
+        (?:(?:🎁\h*)?(.+?):\h*)?
+            (\d+(?:,\d{3})*(?:\.\d*)?)/(\d+(?:,\d{3})*(?:\.\d*)?)
+        (\h+credits\h+used)?(?:,?\h+expires\h+in\h+(\d+)\h+days?)?
+        /#
+        let lines = text.split(whereSeparator: \.isNewline).map {
+            $0.trimmingCharacters(in: .whitespaces.union(CharacterSet(charactersIn: "┃│|")))
+        }
+        // 到期说明被换行折到下一行时并回上一行。
+        let unwrapped = lines.joined(separator: "\n").replacingOccurrences(
+            of: #"\h*\R\h*(expires in \d+ days?)\h*(?=\R|$)"#,
+            with: " $1",
+            options: .regularExpression
+        )
+        var used = 0.0
+        var total = 0.0
+        var expiryDays: Int?
+        var foundGrant = false
+        var inBonusSection = false
+
+        for rawLine in unwrapped.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.wholeMatch(of: headerPattern) != nil {
+                inBonusSection = true
+                continue
+            }
+            guard let grant = line.wholeMatch(of: grantPattern),
+                  grant.1?.lowercased().hasSuffix("bonus credits") == true || (inBonusSection && grant.4 != nil),
+                  let grantUsed = Double(grant.2.replacingOccurrences(of: ",", with: "")),
+                  let grantTotal = Double(grant.3.replacingOccurrences(of: ",", with: ""))
+            else {
+                inBonusSection = false
+                continue
+            }
+            foundGrant = true
+            used += grantUsed
+            total += grantTotal
+            if let days = grant.5.flatMap({ Int($0) }) {
+                expiryDays = min(expiryDays ?? days, days)
+            }
+        }
+        return foundGrant ? (used, total, expiryDays) : (nil, nil, nil)
     }
 
     private static func overageStatus(_ text: String) -> String? {

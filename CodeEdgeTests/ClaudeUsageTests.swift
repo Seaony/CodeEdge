@@ -835,4 +835,122 @@ struct ClaudeUsageTests {
         #expect(recorder.requests[1].value(forHTTPHeaderField: "User-Agent") == "claude-code/2.1.5")
         #expect(usage.windows.map(\.label) == ["Session", "Weekly"])
     }
+
+    @Test
+    func claudeKeychainServiceFollowsClaudeCodeProfileNaming() {
+        let base = "Claude Code-credentials"
+        #expect(UsageCollector.claudeKeychainService(environment: [:]) == base)
+        #expect(UsageCollector.claudeKeychainService(environment: ["CLAUDE_CONFIG_DIR": "/synthetic/custom-claude"]) == base + "-bd20c6cd")
+        #expect(UsageCollector.claudeKeychainService(environment: [
+            "CLAUDE_CONFIG_DIR": "/synthetic/custom-claude", "CLAUDE_SECURESTORAGE_CONFIG_DIR": "",
+        ]) == base)
+        #expect(UsageCollector.claudeKeychainService(environment: [
+            "CLAUDE_CONFIG_DIR": "/synthetic/custom-claude", "CLAUDE_SECURESTORAGE_CONFIG_DIR": "/synthetic/secure-claude",
+        ]) == base + "-d49f32c7")
+        // 组合形式的 é 要先规范化再哈希。
+        #expect(UsageCollector.claudeKeychainService(environment: ["CLAUDE_CONFIG_DIR": "/synthetic/cafe\u{301}"]) == base + "-fdc632a8")
+    }
+
+    @Test
+    func creditsOnlyCLIPanelIsComplete() throws {
+        let text = """
+        Settings Status Config Usage Stats
+        What's contributing to your usage?
+        Approximate · sessions on this computer only
+        80% Start fresh when you switch tasks
+        Usage credits
+        █████ 57% used
+        $57.00 / $100.00 spent · Resets Dec 1 (Asia/Calcutta)
+        Session
+        Estimated cost: $0.0000
+        """
+        let snapshot = try ClaudeCLIUsageFetcher.parse(text)
+        #expect(snapshot.sessionPercentLeft == nil)
+        #expect(snapshot.weeklyPercentLeft == nil)
+        #expect(snapshot.providerCost?.used == 57)
+        #expect(snapshot.providerCost?.limit == 100)
+        #expect(ClaudeCLIUsageFetcher.usageComplete(text))
+        #expect(!ClaudeCLIUsageFetcher.usageComplete("Usage credits\nLoading usage data"))
+        let usage = ClaudeCLIUsageFetcher.providerUsage(snapshot: snapshot, now: Date())
+        #expect(usage.windows.map(\.id) == ["claude-spend-limit"])
+        #expect(abs((usage.windows.first?.usedFraction ?? 0) - 0.57) < 1e-9)
+        #expect(throws: (any Error).self) { try ClaudeCLIUsageFetcher.parse("Usage credits\nLoading usage data") }
+    }
+
+    @Test
+    func earlierCreditsCannotValidateLoadingOrEmptyUsagePanel() throws {
+        let earlier = "Usage credits\n$25 / $100 spent\n"
+        for panel in ["Loading usage data", "No usage data"] {
+            #expect(throws: (any Error).self) {
+                try ClaudeCLIUsageFetcher.parse(earlier + "Settings Status Config Usage Stats\n" + panel)
+            }
+        }
+        let quota = try ClaudeCLIUsageFetcher.parse(
+            earlier + "Settings Status Config Usage Stats\nCurrent session\n12% used")
+        #expect(quota.providerCost == nil)
+        #expect(quota.sessionPercentLeft == 88)
+    }
+
+    @Test
+    func trailingStatusScreenKeepsNewestUsagePanelAuthoritative() throws {
+        let header = "Settings:  Status   Config   Usage"
+        let status = "\(header)\nLogin method: Claude Max Account\nAccount: user@example.com\n"
+        let quota = "\(header)\nCurrent session\n10% used\nCurrent week (all models)\n20% used\n"
+        let snapshot = try ClaudeCLIUsageFetcher.parse(quota + status)
+        #expect(snapshot.sessionPercentLeft == 90)
+        #expect(snapshot.weeklyPercentLeft == 80)
+        for newer in ["Loading usage data", "No usage data"] {
+            #expect(throws: (any Error).self) {
+                try ClaudeCLIUsageFetcher.parse(quota + "\(header)\n\(newer)\n" + status)
+            }
+        }
+    }
+
+    private static let productBreakdown = #"""
+    {"rows":[{"key":"claude_code","display_name":"Claude Code","percent":96},
+             {"key":"chat","display_name":"Chats","percent":1},
+             {"key":"cowork","display_name":"Cowork","percent":3},
+             {"key":"other","display_name":"Other","percent":0}]}
+    """#
+
+    private func breakdownData(_ block: String?, weekly: String = "seven_day") -> Data {
+        let field = block.map { #", "seven_day_breakdown": \#($0)"# } ?? ""
+        return Data(#"{"five_hour":{"utilization":7},"\#(weekly)":{"utilization":71}\#(field)}"#.utf8)
+    }
+
+    @Test(arguments: [false, true])
+    func weeklyProductBreakdownIsSortedSharesNotQuota(isWeb: Bool) throws {
+        let usage = try UsageParser.parse(breakdownData(Self.productBreakdown), descriptor: descriptor, claudeWeb: isWeb)
+        #expect(usage.details.map(\.id) == ["claude.product.claude_code", "claude.product.cowork", "claude.product.chat"])
+        #expect(usage.details.map(\.value) == ["96%", "3%", "1%"])
+        #expect(usage.windows.map(\.id) == ["claude-five_hour", "claude-seven_day"])
+        #expect(usage.additionalWindows.isEmpty)
+    }
+
+    @Test(arguments: [
+        nil, "null", "{}", "[]", #"{"rows":null}"#, #"{"rows":[]}"#,
+        #"{"rows":[{"display_name":"Chats","percent":100}]}"#,
+        #"{"rows":[{"key":" ","percent":100}]}"#,
+        #"{"rows":[{"key":"chat","percent":"100"}]}"#,
+        #"{"rows":[{"key":"chat","percent":true}]}"#,
+        #"{"rows":[{"key":"chat","percent":101}]}"#,
+        #"{"rows":[{"key":"chat","percent":104},{"key":"cowork","percent":-4}]}"#,
+        #"{"rows":[{"key":"chat","percent":60},{"key":"cowork","percent":30}]}"#,
+        #"{"rows":[{"key":"chat","percent":50},{"key":"chat","percent":50}]}"#,
+        #"{"rows":[{"key":"chat","percent":0},{"key":"cowork","percent":0}]}"#,
+        #"{"rows":[{"key":"chat","percent":50},{"key":"cowork","percent":50},"junk"]}"#,
+    ] as [String?])
+    func malformedBreakdownIsDroppedWholeAndWeeklyStays(block: String?) throws {
+        let usage = try UsageParser.parse(breakdownData(block), descriptor: descriptor)
+        #expect(usage.details.isEmpty)
+        #expect(usage.windows.last?.usedFraction == 0.71)
+    }
+
+    @Test
+    func appsOnlyWeeklyFallbackDoesNotBorrowCombinedBreakdown() throws {
+        let usage = try UsageParser.parse(
+            breakdownData(Self.productBreakdown, weekly: "seven_day_oauth_apps"), descriptor: descriptor)
+        #expect(usage.windows.map(\.label) == ["Session", "OAuth apps"])
+        #expect(usage.details.isEmpty)
+    }
 }

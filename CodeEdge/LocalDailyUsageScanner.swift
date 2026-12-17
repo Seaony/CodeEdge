@@ -28,6 +28,10 @@ actor LocalDailyUsageScanner {
         let tokens: Tokens
         let cacheWrite1h: Int
         let isSidechain: Bool
+        // 读取时不再按提供方过滤，统计时才按它分流，这样 Claude 与 Vertex 的同一请求只会算一次。
+        var isVertex = false
+        // 流式记录还没结束的中间快照，完整记录不会被它覆盖。
+        var isIncomplete = false
     }
 
     private struct CodexEventKey: Codable, Hashable {
@@ -298,16 +302,19 @@ actor LocalDailyUsageScanner {
         }
 
         // 桌面版 Cowork 的 audit.jsonl 和内嵌会话各存一份，两种写法都要认才能只计一次。
-        var dedupeKey: String? {
+        // 消息 ID 和请求 ID 都非空时 Claude 与 Vertex 共用同一个键；空白 ID 和会话兜底键只在各自提供方内去重。
+        func dedupeKey(isVertex: Bool) -> String? {
             guard let messageID = message?.id else { return nil }
+            let scope = isVertex ? "|vertex" : "|claude"
             if let requestID = requestID ?? snakeRequestID {
-                return "\(messageID):\(requestID)"
+                let isBlank = [messageID, requestID].contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                return "\(messageID):\(requestID)" + (isBlank ? scope : "")
             }
             guard !messageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let sessionID = sessionID ?? snakeSessionID,
                   !sessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return nil }
-            return "session:\(sessionID):\(messageID)"
+            return "session:\(sessionID):\(messageID)" + scope
         }
 
         struct Message: Decodable {
@@ -732,7 +739,7 @@ actor LocalDailyUsageScanner {
     }
 
     private struct ClaudeFileState: Codable {
-        static let currentParserVersion = 4
+        static let currentParserVersion = 5
 
         var parserVersion = currentParserVersion
         var size: UInt64 = 0
@@ -1259,16 +1266,18 @@ actor LocalDailyUsageScanner {
             }
 
             let resumeState = state.resumeState
+            // 谓词在解码同一行之前同步调用，借它记下这一行是不是 Vertex。
+            var isVertexLine = false
+            var hasNullStopReason = false
             let readResult = Self.readJSONLines(
                 from: file.url,
                 resumeState: resumeState,
                 matchingAny: [#""type":"assistant""#],
                 accepting: { value in
-                    switch filter {
-                    case .all: true
-                    case .vertexOnly: VertexAILogClassifier.isVertexUsageEntry(value)
-                    case .excludeVertex: !VertexAILogClassifier.isVertexUsageEntry(value)
-                    }
+                    isVertexLine = VertexAILogClassifier.isVertexUsageEntry(value)
+                    let message = (value as? [String: Any])?["message"] as? [String: Any]
+                    hasNullStopReason = message?["stop_reason"] is NSNull
+                    return true
                 },
                 as: ClaudeLogLine.self
             ) { line in
@@ -1297,9 +1306,14 @@ actor LocalDailyUsageScanner {
                         tokens.cacheWrite,
                         max(0, usage.cacheCreation?.ephemeral1hInputTokens ?? 0)
                     ),
-                    isSidechain: line.isSidechain ?? false
+                    isSidechain: line.isSidechain ?? false,
+                    isVertex: isVertexLine,
+                    // 代理可能在 message_start 放不含缓存的本地估算值，所以缺 stop_reason 本身不算未完成。
+                    isIncomplete: hasNullStopReason && tokens.input > 0 && tokens.output == 0
+                        && usage.cacheReadInputTokens == nil && usage.cacheCreationInputTokens == nil
                 )
-                if let key = line.dedupeKey {
+                if let key = line.dedupeKey(isVertex: isVertexLine) {
+                    if sample.isIncomplete, let existing = state.keyedSamples[key], !existing.isIncomplete { return }
                     state.keyedSamples[key] = sample
                 } else {
                     state.unkeyedSamples.append(sample)
@@ -1345,7 +1359,14 @@ actor LocalDailyUsageScanner {
             }
             unkeyedSamples.append(contentsOf: state.unkeyedSamples)
         }
-        let samples = keyedSamples.values.map(\.sample) + unkeyedSamples
+        // 先在两个提供方之间去重，再按提供方分流。
+        let samples = (keyedSamples.values.map(\.sample) + unkeyedSamples).filter {
+            switch filter {
+            case .all: true
+            case .vertexOnly: $0.isVertex
+            case .excludeVertex: !$0.isVertex
+            }
+        }
         guard !samples.isEmpty else { return }
         var rateCache: [String: RateResolution] = [:]
         for sample in samples {
@@ -1867,6 +1888,9 @@ actor LocalDailyUsageScanner {
         _ candidate: (path: String, sample: ClaudeSample),
         over existing: (path: String, sample: ClaudeSample)
     ) -> Bool {
+        if candidate.sample.isIncomplete != existing.sample.isIncomplete {
+            return existing.sample.isIncomplete
+        }
         if candidate.sample.isSidechain != existing.sample.isSidechain {
             return existing.sample.isSidechain
         }

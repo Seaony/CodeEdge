@@ -89,4 +89,44 @@ struct AlibabaCodingPlanTests {
         #expect(AlibabaCodingPlanFetcher.Region.chinaMainland.currentRegionID == "cn-beijing")
         #expect(AlibabaCodingPlanFetcher.clean("'quoted-key'") == "quoted-key")
     }
+
+    private static func cookie(_ name: String, _ value: String, domain: String, path: String = "/", ttl: TimeInterval = 3600) throws -> HTTPCookie {
+        try #require(HTTPCookie(properties: [
+            .domain: domain, .path: path, .name: name, .value: value, .expires: Date().addingTimeInterval(ttl),
+        ]))
+    }
+
+    @Test
+    func browserSessionsIsolateIdenticallyNamedRegionalCookies() throws {
+        let cookies = try ["aliyun.com", "alibabacloud.com"].flatMap { domain in
+            try ["login_aliyunid_ticket", "login_aliyunid_pk"].map {
+                try Self.cookie($0, domain, domain: ".\(domain)")
+            }
+        }
+        #expect(AlibabaCodingPlanFetcher.isAuthenticated(cookies, region: .international))
+        let mainland = cookies.filter { $0.domain.contains("aliyun.com") }
+        #expect(!AlibabaCodingPlanFetcher.isAuthenticated(mainland, region: .international))
+        #expect(AlibabaCodingPlanFetcher.isAuthenticated(mainland, region: .chinaMainland))
+        let intl = try #require(AlibabaCodingPlanFetcher.Cookies(cookies: cookies, region: .international))
+        #expect(intl.api == "login_aliyunid_pk=alibabacloud.com; login_aliyunid_ticket=alibabacloud.com")
+        let cn = try #require(AlibabaCodingPlanFetcher.Cookies(cookies: cookies, region: .chinaMainland))
+        #expect(cn.api == "login_aliyunid_pk=aliyun.com; login_aliyunid_ticket=aliyun.com")
+    }
+
+    @Test
+    func requestHeadersAreScopedByUrlPathAndSkipLookalikeDomainsAndExpired() throws {
+        let region = AlibabaCodingPlanFetcher.Region.international
+        let cookies = [
+            try Self.cookie("login_aliyunid_ticket", "t", domain: ".alibabacloud.com"),
+            try Self.cookie("route", "rpc", domain: ".alibabacloud.com", path: "/data"),
+            try Self.cookie("route", "info", domain: ".alibabacloud.com", path: "/tool"),
+            try Self.cookie("route", "dash", domain: ".alibabacloud.com", path: region.dashboard.path),
+            try Self.cookie("evil", "x", domain: ".evilalibabacloud.com"),
+            try Self.cookie("old", "x", domain: ".alibabacloud.com", ttl: -60),
+        ]
+        let headers = try #require(AlibabaCodingPlanFetcher.Cookies(cookies: cookies, region: region))
+        #expect(headers.api == "login_aliyunid_ticket=t; route=rpc")
+        #expect(headers.userInfo == "login_aliyunid_ticket=t; route=info")
+        #expect(headers.dashboard == "login_aliyunid_ticket=t; route=dash")
+    }
 }

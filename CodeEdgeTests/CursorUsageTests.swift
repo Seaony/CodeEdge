@@ -146,4 +146,42 @@ struct CursorUsageTests {
         // 手动填写的 Cookie 不按应用令牌判断。
         #expect(!CursorUsageFetcher.isExpiredAppToken("WorkosCursorSessionToken=" + jwt(#"{"exp":1000}"#), now: now))
     }
+
+    @Test
+    func estimatesGrokAndComposerFromListPricesWhenTotalCentsIsOmitted() throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codeedge-cursor-list-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let dir = home.appendingPathComponent(".config/tokscale/cursor-cache", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let now = Date(timeIntervalSince1970: 1_795_000_000)
+        let ms = Int64(now.timeIntervalSince1970 * 1000)
+        func event(_ id: String, _ model: String, _ usage: String) -> String {
+            #"{"usageEventId":"\#(id)","conversationId":"c-\#(id)","timestamp":\#(ms),"model":"\#(model)","tokenUsage":\#(usage)}"#
+        }
+        let events = [
+            event("1", "grok-4.7", #"{"inputTokens":100,"outputTokens":50,"cacheReadTokens":200}"#),
+            // 提示词 150K + 50K 缓存正好 200K，整条按长上下文价。
+            event("2", "grok-4.6", #"{"inputTokens":150000,"outputTokens":1000,"cacheReadTokens":50000}"#),
+            event("3", "composer-2.5", #"{"inputTokens":100,"outputTokens":50,"cacheReadTokens":200}"#),
+            // 带 cache write、非法金额和未知型号都不估算。
+            event("4", "composer-2.5", #"{"inputTokens":100,"cacheWriteTokens":10}"#),
+            event("5", "grok-4.6", #"{"inputTokens":100,"totalCents":-1}"#),
+            event("6", "grok-4.6-unlisted", #"{"inputTokens":100}"#),
+        ].joined(separator: ",")
+        let payload = """
+        {"usageEventsDisplay":[\(events)]}
+        """
+        try Data(payload.utf8).write(to: dir.appendingPathComponent("usage.json"))
+
+        guard case let .report(report) = CursorLocalJSONReader.load(home: home, now: now) else {
+            Issue.record("Expected a report")
+            return
+        }
+        // 0.0006 + 0.662 + 0.000215，其余三条无价，所以只有部分金额。
+        #expect(report.today?.valueUSD == nil)
+        #expect(abs((report.today?.partialValueUSD ?? 0) - 0.662815) < 1e-9)
+        // 估算不进入 Cursor 计量花费。
+        #expect(report.meteredCostUSD == nil)
+    }
 }

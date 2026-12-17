@@ -364,10 +364,88 @@ nonisolated enum CodexUsageFetcher {
             request.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-Id")
         }
         let data = try await perform(request, session: session)
-        var usage = try parseUsage(data, now: now)
+        // 无上限账号可能没有额度窗口，要先补查月度用量，否则空响应会被当成无效。
+        let monthly = await uncappedMonthlyCreditsDetail(
+            data, usageURL: resolvedUsageURL(environment: environment),
+            fallbackAccountID: auth.accountID, session: session
+        ) {
+            $0.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            $0.setValue(auth.accountID, forHTTPHeaderField: "ChatGPT-Account-Id")
+        }
+        var usage = try parseUsage(data, now: now, allowEmpty: monthly != nil)
         usage.codexResetCredits = try await fetchResetCredits(
             auth: auth, session: session, environment: environment, now: now)
+        if let monthly { usage.details.append(monthly) }
         return usage
+    }
+
+    /// 只有工作区套餐且 spend_control 里没有个人上限时，才去读本月已用 credits。
+    static func shouldFetchUncappedMonthlyCredits(responseData: Data) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] else { return false }
+        let spend = (root["spend_control"] ?? root["spendControl"]) as? [String: Any]
+        guard spend != nil || root["spend_control"] != nil || root["spendControl"] != nil else { return false }
+        let limits: [Any?] = [
+            root["individual_limit"], root["individualLimit"],
+            (root["rate_limit"] as? [String: Any])?["individual_limit"],
+            spend?["individual_limit"], spend?["individualLimit"],
+        ]
+        guard limits.allSatisfy({ $0 == nil || $0 is NSNull }) else { return false }
+        let plan = ((root["plan_type"] ?? root["planType"]) as? String)?.lowercased()
+        return !["guest", "free", "go", "plus", "pro"].contains(plan ?? "")
+    }
+
+    /// 无上限账号返回本月已用 credits；有上限、非 credit 单位或数值异常都返回 nil。
+    static func parseUncappedMonthlyCredits(_ data: Data) -> Double? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if let unit = root["balance_unit"], !(unit is NSNull) {
+            guard (unit as? String)?.lowercased() == "credit" else { return nil }
+        }
+        let used: Double?
+        switch root["current_month_usage"] {
+        case let value as NSNumber where CFGetTypeID(value) != CFBooleanGetTypeID(): used = value.doubleValue
+        case let value as String: used = Double(value.trimmingCharacters(in: .whitespacesAndNewlines))
+        default: used = nil
+        }
+        guard let used, used.isFinite, used >= 0 else { return nil }
+        if let monthly = root["effective_monthly_limit"] as? [String: Any] {
+            let mode = (monthly["enforcement_mode"] as? String)?.lowercased()
+            let inactive = mode.map { ["none", "off", "disabled", "no_limit"].contains($0) } ?? false
+            if !inactive, !(monthly["limit"] == nil || monthly["limit"] is NSNull) { return nil }
+        }
+        return used
+    }
+
+    /// OAuth 与 Web 共用：由调用方决定怎么认证（Bearer 或浏览器 Cookie）。
+    private static func uncappedMonthlyCreditsDetail(
+        _ responseData: Data,
+        usageURL: URL,
+        fallbackAccountID: String? = nil,
+        session: URLSession,
+        authorize: (inout URLRequest) -> Void
+    ) async -> UsageDetail? {
+        guard shouldFetchUncappedMonthlyCredits(responseData: responseData),
+              let root = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any],
+              let accountID = cleaned((root["account_id"] ?? root["accountId"]) as? String)
+                ?? cleaned(fallbackAccountID) else { return nil }
+        let usageURL = usageURL.absoluteString
+        guard usageURL.hasSuffix("/wham/usage") else { return nil }
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.subtract(CharacterSet(charactersIn: "/?#%"))
+        guard let encoded = accountID.addingPercentEncoding(withAllowedCharacters: allowed), !encoded.isEmpty,
+              let url = URL(string: String(usageURL.dropLast("/wham/usage".count))
+                + "/accounts/\(encoded)/spend-controls/current-user/monthly-usage")
+        else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+        request.setValue("CodeEdge", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        authorize(&request)
+        guard let data = try? await perform(request, session: session),
+              let used = parseUncappedMonthlyCredits(data) else { return nil }
+        let text = used.formatted(.number.locale(Locale(identifier: "en_US")).precision(.fractionLength(0...2)))
+        return UsageDetail(
+            id: "codex-monthly-credits",
+            label: "Monthly credits",
+            value: AppLocalization.text("已用 \(text) · 无上限", "\(text) used · No cap"))
     }
 
     // 对齐 CodexBar：Codex CLI 可能正在原子改写 auth.json，遇到缺失或待刷新状态时短暂重读两次。
@@ -479,7 +557,13 @@ nonisolated enum CodexUsageFetcher {
                 request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
                 request.setValue("CodexBar", forHTTPHeaderField: "User-Agent")
                 let data = try await perform(request, session: session)
-                let usage = try parseUsage(data, now: now)
+                let monthly = await uncappedMonthlyCreditsDetail(
+                    data, usageURL: usageURL, session: session
+                ) {
+                    $0.setValue(candidate.header, forHTTPHeaderField: "Cookie")
+                }
+                var usage = try parseUsage(data, now: now, allowEmpty: monthly != nil)
+                if let monthly { usage.details.append(monthly) }
                 if manualCookie == nil { await cacheUpdate(candidate.header) }
                 return usage
             } catch is CancellationError {
@@ -614,14 +698,14 @@ nonisolated enum CodexUsageFetcher {
         }
     }
 
-    private static func parseUsage(_ data: Data, now: Date) throws -> ProviderUsage {
+    private static func parseUsage(_ data: Data, now: Date, allowEmpty: Bool = false) throws -> ProviderUsage {
         guard let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw CodexUsageError.invalidResponse
         }
         let credits = response["credits"] as? [String: Any]
         let balance = formattedCredits(credits?["balance"])
         var parsed = try? UsageParser.parse(data, descriptor: descriptor)
-        if parsed == nil, let balance {
+        if parsed == nil, balance != nil || allowEmpty {
             parsed = ProviderUsage(
                 id: descriptor.id, state: .ready, windows: [], balance: balance,
                 plan: ((response["plan_type"] as? String) ?? (response["planType"] as? String))

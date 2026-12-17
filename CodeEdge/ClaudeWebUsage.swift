@@ -238,7 +238,9 @@ enum ClaudeWebUsageFetcher {
         } catch UsageCollectionError.requestFailed(429) {
             rateLimited = true
         }
-        guard parsedUsage != nil || cost != nil || balance != nil else {
+        // 生效中的 Duet 额度也算这个组织有额度数据，组织回退不会越过它。
+        let duet = duetWindow(from: usageData, now: Date())
+        guard parsedUsage != nil || cost != nil || balance != nil || duet != nil else {
             // 接口正常回了 JSON 只是没有任何额度窗口时，说明账号没有额度数据，而不是解析失败。
             guard (try? JSONSerialization.jsonObject(with: usageData)) is [String: Any] else {
                 throw UsageCollectionError.unreadableResponse
@@ -251,6 +253,7 @@ enum ClaudeWebUsageFetcher {
         var usage = parsedUsage ?? ProviderUsage(
             id: descriptor.id, state: .ready, windows: [], updatedAt: Date()
         )
+        if let duet { usage.additionalWindows.append(duet) }
         usage.providerCost = cost
         usage.balance = balance
         // 有按模型的周额度时不拿消费上限顶替主窗口。
@@ -267,6 +270,40 @@ enum ClaudeWebUsageFetcher {
             )]
         }
         return (usage, rateLimited)
+    }
+
+    /// 每周 Duet 额度（maple_sundial）：作为独立额度展示，重置或活动结束取较早者为到期时间。
+    static func duetWindow(from data: Data, now: Date) -> UsageWindow? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let block = root["maple_sundial"] as? [String: Any],
+              block["started"] as? Bool == true,
+              let limit = (block["limit_dollars"] as? NSNumber)?.doubleValue,
+              let remaining = (block["remaining_dollars"] as? NSNumber)?.doubleValue,
+              limit.isFinite, limit > 0, remaining.isFinite, (0...limit).contains(remaining),
+              let resetsAt = isoDate(block["resets_at"]),
+              let endsAt = isoDate(block["ends_at"])
+        else { return nil }
+        let deadline = min(resetsAt, endsAt)
+        guard deadline > now else { return nil }
+        let amounts = String(format: "$%.2f / $%.2f", remaining, limit)
+        return UsageWindow(
+            id: "claude-duet-credit",
+            label: AppLocalization.text("Duet 额度", "Duet credit"),
+            usedFraction: (limit - remaining) / limit,
+            resetsAt: deadline,
+            detail: endsAt < resetsAt
+                ? amounts + AppLocalization.text("（到期）", " (expires)")
+                : amounts,
+            windowMinutes: nil
+        )
+    }
+
+    private static func isoDate(_ value: Any?) -> Date? {
+        guard let text = value as? String else { return nil }
+        let plain = ISO8601DateFormatter()
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return plain.date(from: text) ?? fractional.date(from: text)
     }
 
     static func accountPlan(from data: Data, organizationID: String) -> String? {

@@ -27,4 +27,17 @@ struct MuseAIUsageTests {
             #expect(!MuseAIUsageFetcher.actionNeedsRediscovery(response))
         }
     }
+
+    @Test func loggedOutLandingPageWithStatus200IsSignedOut() {
+        let url = URL(string: "https://muse.ai/")!
+        let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let plain = #"{"prelude":{"user":{"kind":"loggedOut","x":1}}}"#
+        let escaped = #"self.__next_f.push([1,"{\\"prelude\\":{\\"user\\":{\\"kind\\":\\"loggedOut\\"}}}"])"#
+        #expect(MuseAIUsageFetcher.signedOut(ok, body: plain))
+        #expect(MuseAIUsageFetcher.signedOut(ok, body: escaped))
+        #expect(!MuseAIUsageFetcher.signedOut(ok, body: #"{"prelude":{"user":{"kind":"loggedIn"}}}"#))
+        #expect(!MuseAIUsageFetcher.actionNeedsRediscovery(
+            HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, body: plain
+        ))
+    }
 }

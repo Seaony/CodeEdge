@@ -430,7 +430,7 @@ nonisolated enum AlibabaTokenPlanFetcher {
             var childEnvironment = environment.filter { allowed.contains($0.key) }
             childEnvironment["PATH"] = directories.joined(separator: ":")
             guard !region.isPersonal else {
-                let data = try await runCLI(binary: binary, arguments: cliArguments(region: region), environment: childEnvironment)
+                let data = try await runCLI(binary: binary, arguments: cliArguments(region: region), environment: childEnvironment, region: region)
                 return try parseCLI(data: data, now: now)
             }
             // Team 的接口地址由我们按区域固定写入，不继承外部环境里的地址或凭据
@@ -442,7 +442,8 @@ nonisolated enum AlibabaTokenPlanFetcher {
                 try Task.checkCancellation()
                 let pageNo = pages.count + 1
                 let data = try await runCLI(
-                    binary: binary, arguments: cliArguments(region: region, pageNo: pageNo), environment: childEnvironment
+                    binary: binary, arguments: cliArguments(region: region, pageNo: pageNo),
+                    environment: childEnvironment, region: region
                 )
                 let page = try parseTeamSeatPage(data, pageNo: pageNo)
                 received += page.data.items.count
@@ -458,7 +459,32 @@ nonisolated enum AlibabaTokenPlanFetcher {
         }.value
     }
 
-    private static func runCLI(binary: String, arguments: [String], environment: [String: String]) async throws -> Data {
+    struct LoginRequired: LocalizedError {
+        let command: String
+
+        var errorDescription: String? {
+            AppLocalization.text(
+                "请先在终端执行 \(command) 登录百炼后重试",
+                "Sign in to Bailian with '\(command)' and try again"
+            )
+        }
+    }
+
+    /// 退出码 3 且 hint 指向 bl 登录命令时，给出对应区域的登录命令；只对个人版生效。
+    static func loginRequired(region: Region, status: Int32, stderr: String) -> LoginRequired? {
+        guard status == 3, region.isPersonal,
+              let json = try? JSONSerialization.jsonObject(with: Data(stderr.utf8)) as? [String: Any],
+              let detail = json["error"] as? [String: Any], detail["code"] as? Int == 3,
+              let hint = detail["hint"] as? String,
+              hint.contains("bl auth login --oauth") || hint.contains("bl auth login --console")
+        else { return nil }
+        let site = region == .internationalPersonal ? " --console-site international" : ""
+        return LoginRequired(command: "bl auth login \(hint.contains("--oauth") ? "--oauth" : "--console")\(site)")
+    }
+
+    static func runCLI(
+        binary: String, arguments: [String], environment: [String: String], region: Region
+    ) async throws -> Data {
         let process = Process()
         let output = Pipe()
         let errors = Pipe()
@@ -481,6 +507,9 @@ nonisolated enum AlibabaTokenPlanFetcher {
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
             let message = String(data: errorData, encoding: .utf8) ?? "bl"
+            if let login = loginRequired(region: region, status: process.terminationStatus, stderr: message) {
+                throw login
+            }
             throw UsageCollectionError.commandFailed(message.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         return data

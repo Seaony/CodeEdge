@@ -211,6 +211,37 @@ struct MiniMaxUsageTests {
         #expect(MiniMaxUsageFetcher.groupIDFromJWT(token) == "123456789")
     }
 
+    private static func jwt(_ payload: [String: Any]) throws -> String {
+        func encode(_ data: Data) -> String {
+            data.base64EncodedString().replacingOccurrences(of: "=", with: "")
+                .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return "\(encode(Data(#"{"alg":"none"}"#.utf8))).\(encode(body)).abcdefghijklmnopqrstuvwxyz1234567890"
+    }
+
+    @Test
+    func jwtGroupIDReadsPascalCaseKeyAndIgnoresGroupNameAndBooleans() throws {
+        let token = try Self.jwt([
+            "GroupName": "My Engineering Team", "isGroup": false, "GroupID": "1845678901234567890",
+        ])
+        #expect(MiniMaxUsageFetcher.groupIDFromJWT(token) == "1845678901234567890")
+        let none = try Self.jwt(["GroupID": false, "GroupName": "My Team", "isGroup": true, "groupType": "personal"])
+        #expect(MiniMaxUsageFetcher.groupIDFromJWT(none) == nil)
+    }
+
+    @Test
+    func storageGroupIDUsesExplicitKeysOnly() {
+        #expect(MiniMaxUsageFetcher.groupID(in: #"{"groups":[{"GroupName":"Team 12345"}]}"#) == nil)
+        #expect(MiniMaxUsageFetcher.groupID(
+            in: #"{"orgId":"55555","groupName":"My Team","isGroup":false,"user":{"GroupID":1845678901234567890}}"#
+        ) == "1845678901234567890")
+        #expect(MiniMaxUsageFetcher.groupID(in: #"{"GroupID":0}"#) == "0")
+        #expect(MiniMaxUsageFetcher.groupID(in: #"{"GroupID":1}"#) == "1")
+        #expect(MiniMaxUsageFetcher.groupID(in: #"{"GroupID":false}"#) == nil)
+        #expect(MiniMaxUsageFetcher.groupID(in: #"{"GroupID":true}"#) == nil)
+    }
+
     @Test
     func apiFetchUsesOfficialThenLegacyEndpointWithExactHeaders() async throws {
         let session = makeSession { request in

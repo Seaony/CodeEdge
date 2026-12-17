@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -757,8 +758,13 @@ actor UsageCollector: UsageCollecting {
             let cachedCookie = await MainActor.run {
                 ProviderPreferences.shared.auxiliarySecret(for: descriptor.id, key: "imported-cookie")
             }
+            let apiKey = await MainActor.run {
+                ProviderPreferences.shared.auxiliarySecret(for: descriptor.id, key: "api-key")
+            }
             return try await MistralUsageFetcher.fetch(
-                credential: resolvedSecret,
+                credential: MistralUsageFetcher.credential(
+                    source: configuration.source, cookie: secret, apiKey: apiKey, environment: environmentValue
+                ),
                 source: configuration.source,
                 session: session,
                 cachedCookieHeader: cachedCookie.isEmpty ? nil : cachedCookie,
@@ -1578,7 +1584,7 @@ actor UsageCollector: UsageCollecting {
         cachedClaudeKeychainCredential = nil
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "Claude Code-credentials",
+            kSecAttrService as String: Self.claudeKeychainService(),
             kSecMatchLimit as String: kSecMatchLimitOne,
             kSecReturnData as String: true,
         ]
@@ -1594,6 +1600,18 @@ actor UsageCollector: UsageCollecting {
             }
         }
         return data
+    }
+
+    // 自定义 CLAUDE_CONFIG_DIR 时 Claude Code 把凭据写进带目录哈希后缀的钥匙串项；
+    // 哈希对象是未展开的原始字符串，先做 NFC 规范化，且 SECURESTORAGE 变量优先（空字符串表示用默认项）。
+    nonisolated static func claudeKeychainService(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        let base = "Claude Code-credentials"
+        guard let directory = environment["CLAUDE_SECURESTORAGE_CONFIG_DIR"] ?? environment["CLAUDE_CONFIG_DIR"],
+              !directory.isEmpty else { return base }
+        let digest = SHA256.hash(data: Data(directory.precomposedStringWithCanonicalMapping.utf8))
+        return base + "-" + digest.map { String(format: "%02x", $0) }.joined().prefix(8)
     }
 
     func invalidateClaudeKeychainCredential(rejectedToken: String) -> Bool {
@@ -1612,7 +1630,7 @@ actor UsageCollector: UsageCollecting {
            let data = readKeychainViaSecurityCLI(service: service) {
             return (errSecSuccess, data)
         }
-        let service = (query[kSecAttrService as String] as? String) ?? "Claude Code-credentials"
+        let service = (query[kSecAttrService as String] as? String) ?? Self.claudeKeychainService()
         let account = query[kSecAttrAccount as String] as? String
         return BrowserCookieAccess.readForeignKeychainItem(
             service: service,

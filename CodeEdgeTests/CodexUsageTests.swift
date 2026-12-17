@@ -172,6 +172,54 @@ struct CodexUsageTests {
     }
 
     @Test
+    func OAuthShowsUncappedMonthlyCreditsForWorkspaceAccounts() async throws {
+        let directory = try Self.temporaryCodexHome()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let token = try Self.jwt([
+            "exp": Self.now.timeIntervalSince1970 + 3_600,
+            "https://api.openai.com/auth": ["chatgpt_account_id": "acct-123"],
+        ])
+        try Data(#"{"tokens":{"access_token":"\#(token)","refresh_token":"refresh"}}"#.utf8)
+            .write(to: directory.appendingPathComponent("auth.json"))
+        let monthlyURL = "https://chatgpt.com/backend-api/accounts/acct-123/spend-controls/current-user/monthly-usage"
+        CodexTestURLProtocol.handler = { request in
+            if request.url?.absoluteString == monthlyURL {
+                return (200, Data(#"{"balance_unit":"credit","current_month_usage":1234.5,"effective_monthly_limit":null}"#.utf8))
+            }
+            if request.url?.path.hasSuffix("rate-limit-reset-credits") == true { return (404, Data()) }
+            return (200, Data(#"""
+            {"account_id":"acct-123","plan_type":"enterprise","spend_control":{"individual_limit":null},
+             "credits":{"has_credits":true,"unlimited":true,"balance":null},
+             "rate_limit":{"primary_window":null,"secondary_window":null}}
+            """#.utf8))
+        }
+        defer { CodexTestURLProtocol.handler = nil }
+
+        let usage = try await CodexUsageFetcher.fetchOAuth(
+            session: Self.session(), environment: ["CODEX_HOME": directory.path], now: Self.now)
+        #expect(usage.balance == nil)
+        #expect(usage.details.first?.id == "codex-monthly-credits")
+        #expect(usage.details.first?.value == AppLocalization.text("已用 1,234.5 · 无上限", "1,234.5 used · No cap"))
+    }
+
+    @Test
+    func uncappedMonthlyCreditsParsingRejectsCappedAndInvalidReadings() {
+        func parse(_ json: String) -> Double? { CodexUsageFetcher.parseUncappedMonthlyCredits(Data(json.utf8)) }
+        #expect(parse(#"{"current_month_usage":0}"#) == 0)
+        #expect(parse(#"{"current_month_usage":"7","effective_monthly_limit":{"limit":500,"enforcement_mode":"off"}}"#) == 7)
+        #expect(parse(#"{"current_month_usage":7,"effective_monthly_limit":{"limit":500,"enforcement_mode":"hard"}}"#) == nil)
+        #expect(parse(#"{"current_month_usage":7,"balance_unit":"usd"}"#) == nil)
+        for bad in ["null", "-1", "true", #""NaN""#, "{}"] {
+            #expect(parse(#"{"current_month_usage":\#(bad)}"#) == nil)
+        }
+        func gate(_ json: String) -> Bool { CodexUsageFetcher.shouldFetchUncappedMonthlyCredits(responseData: Data(json.utf8)) }
+        #expect(gate(#"{"plan_type":"enterprise","spend_control":{"individual_limit":null}}"#))
+        #expect(!gate(#"{"plan_type":"pro","spend_control":{"individual_limit":null}}"#))
+        #expect(!gate(#"{"plan_type":"team","spend_control":{"individual_limit":{"limit":5}}}"#))
+        #expect(!gate(#"{"plan_type":"team"}"#))
+    }
+
+    @Test
     func expiredOAuthFailsBeforeHTTPAndCanFallBackToCLI() async {
         let directory = try! Self.temporaryCodexHome()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -239,6 +287,31 @@ struct CodexUsageTests {
             now: Self.now)
         #expect(usage.windows.count == 1)
         #expect(usage.details.isEmpty)
+    }
+
+    @Test
+    func webShowsUncappedMonthlyCreditsWithTheBrowserSession() async throws {
+        let monthlyURL = "https://chatgpt.com/backend-api/accounts/acct-123/spend-controls/current-user/monthly-usage"
+        CodexTestURLProtocol.handler = { request in
+            if request.url?.absoluteString == monthlyURL {
+                // 只用浏览器 Cookie，不带任何 Bearer。
+                #expect(request.value(forHTTPHeaderField: "Cookie") == "session=abc")
+                #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+                return (200, Data(#"{"balance_unit":"credit","current_month_usage":1234.5,"effective_monthly_limit":null}"#.utf8))
+            }
+            return (200, Data(#"""
+            {"account_id":"acct-123","plan_type":"enterprise","spend_control":{"individual_limit":null},
+             "credits":{"has_credits":true,"unlimited":true,"balance":null},
+             "rate_limit":{"primary_window":null,"secondary_window":null}}
+            """#.utf8))
+        }
+        defer { CodexTestURLProtocol.handler = nil }
+
+        let usage = try await CodexUsageFetcher.fetchWeb(
+            manualCookie: "session=abc", cachedCookie: nil, allowBrowserImport: false,
+            session: Self.session(), now: Self.now)
+        #expect(usage.windows.isEmpty)
+        #expect(usage.details.first?.value == AppLocalization.text("已用 1,234.5 · 无上限", "1,234.5 used · No cap"))
     }
 
     @Test

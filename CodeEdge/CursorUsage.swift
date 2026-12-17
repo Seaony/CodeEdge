@@ -651,6 +651,10 @@ nonisolated enum CursorLocalJSONReader {
         var totalCostUSD: Double = 0
         var hasAnyCost = false
         var hasMissingCost = false
+        // 本月 Cursor 计量花费只认供应商给的金额，不含按公开价估算的部分。
+        var meteredCostUSD: Double = 0
+        var hasAnyMetered = false
+        var hasMissingMetered = false
 
         for row in deduped {
             let date = Date(timeIntervalSince1970: Double(row.timestampMS) / 1000)
@@ -660,6 +664,12 @@ nonisolated enum CursorLocalJSONReader {
             var bucket = dayTotals[day] ?? (0, 0, false, false)
             bucket.tokens += tokens
             if let cents = row.costCents {
+                meteredCostUSD += cents / 100
+                hasAnyMetered = true
+            } else {
+                hasMissingMetered = true
+            }
+            if let cents = row.estimatedCents ?? row.costCents {
                 let usd = cents / 100
                 totalCostUSD += usd
                 hasAnyCost = true
@@ -698,7 +708,7 @@ nonisolated enum CursorLocalJSONReader {
             today: todayUsage,
             last30Days: last30Usage,
             last30DaysDaily: dailyPoints,
-            meteredCostUSD: isComplete && hasAnyCost && !hasMissingCost ? totalCostUSD : nil,
+            meteredCostUSD: isComplete && hasAnyMetered && !hasMissingMetered ? meteredCostUSD : nil,
             isComplete: isComplete
         ))
     }
@@ -804,6 +814,8 @@ nonisolated enum CursorLocalJSONReader {
         let model: String
         let totalTokens: Int64
         let costCents: Double?
+        /// 事件缺 totalCents 时按公开价估算的金额；只用于展示，不计入计量花费。
+        let estimatedCents: Double?
 
         var rankCost: Double { costCents ?? 0 }
 
@@ -840,6 +852,11 @@ nonisolated enum CursorLocalJSONReader {
             self.identity = Identity(conversation: conversation, model: model, timestamp: timestamp.milliseconds)
             self.totalTokens = usage?.totalTokens ?? 0
             self.costCents = usage?.totalCents ?? charged?.value
+            self.estimatedCents = usage.flatMap {
+                $0.totalCentsOmitted ? CursorListPricing.costCents(
+                    model: model, input: $0.input, output: $0.output, cacheRead: $0.cacheRead, cacheWrite: $0.cacheWrite
+                ) : nil
+            }
         }
 
         private static func nonempty(_ value: String?) -> String? {
@@ -917,6 +934,12 @@ nonisolated enum CursorLocalJSONReader {
     private struct Tokens: Decodable {
         let totalTokens: Int64
         let totalCents: Double?
+        /// 字段缺失或为 null；值非法（如负数）不算缺失，保持无价。
+        let totalCentsOmitted: Bool
+        let input: Int64
+        let output: Int64
+        let cacheRead: Int64
+        let cacheWrite: Int64
 
         enum CodingKeys: String, CodingKey {
             case inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalCents
@@ -928,19 +951,24 @@ nonisolated enum CursorLocalJSONReader {
             let read: Int64
             let write: Int64
             let cost: Double?
+            let omitted: Bool
             if let container = try? decoder.container(keyedBy: CodingKeys.self) {
                 input = try container.decodeIfPresent(Count.self, forKey: .inputTokens)?.value ?? 0
                 output = try container.decodeIfPresent(Count.self, forKey: .outputTokens)?.value ?? 0
                 read = try container.decodeIfPresent(Count.self, forKey: .cacheReadTokens)?.value ?? 0
                 write = try container.decodeIfPresent(Count.self, forKey: .cacheWriteTokens)?.value ?? 0
-                cost = try container.decodeIfPresent(Amount.self, forKey: .totalCents)?.value
+                let amount = try container.decodeIfPresent(Amount.self, forKey: .totalCents)
+                cost = amount?.value
+                omitted = amount == nil
             } else {
                 var container = try decoder.unkeyedContainer()
                 input = container.isAtEnd ? 0 : try container.decodeIfPresent(Count.self)?.value ?? 0
                 output = container.isAtEnd ? 0 : try container.decodeIfPresent(Count.self)?.value ?? 0
                 read = container.isAtEnd ? 0 : try container.decodeIfPresent(Count.self)?.value ?? 0
                 write = container.isAtEnd ? 0 : try container.decodeIfPresent(Count.self)?.value ?? 0
-                cost = container.isAtEnd ? nil : try container.decodeIfPresent(Amount.self)?.value
+                let amount = container.isAtEnd ? nil : try container.decodeIfPresent(Amount.self)
+                cost = amount?.value
+                omitted = amount == nil
                 guard container.isAtEnd else { throw InvalidCache.row }
             }
             var total: Int64 = 0
@@ -951,6 +979,44 @@ nonisolated enum CursorLocalJSONReader {
             }
             totalTokens = total
             totalCents = cost
+            totalCentsOmitted = omitted
+            self.input = input
+            self.output = output
+            self.cacheRead = read
+            self.cacheWrite = write
         }
+    }
+}
+
+/// Cursor 事件缺 totalCents 时的公开价估算，只认精确模型名。
+/// Grok 价格来自 xAI API 定价，提示词达到 200K（含）后整条按长上下文价；Composer 为 Cursor 公布价。
+/// 没有公布 cache write 价，带 cache write 的事件不估算。
+nonisolated enum CursorListPricing {
+    private struct Rates {
+        let input: Double
+        let cacheRead: Double
+        let output: Double
+        var long: (input: Double, cacheRead: Double, output: Double)?
+    }
+
+    // 单位：美元 / 百万 Token。
+    private static let rates: [String: Rates] = [
+        "grok-4.5": Rates(input: 2, cacheRead: 0.3, output: 6, long: (4, 0.6, 12)),
+        "grok-4.6": Rates(input: 2, cacheRead: 0.5, output: 6, long: (4, 1, 12)),
+        "grok-4.7": Rates(input: 2, cacheRead: 0.5, output: 6, long: (4, 1, 12)),
+        "composer-2.5": Rates(input: 0.5, cacheRead: 0.2, output: 2.5),
+        "composer-2.5-fast": Rates(input: 3, cacheRead: 0.5, output: 15),
+    ]
+
+    static func costCents(model: String, input: Int64, output: Int64, cacheRead: Int64, cacheWrite: Int64) -> Double? {
+        guard let rates = rates[model], cacheWrite <= 0 else { return nil }
+        let read = Double(cacheRead)
+        let prompt = Double(input) + read
+        let tier = prompt >= 200_000 ? rates.long : nil
+        let inputRate = tier?.input ?? rates.input
+        let readRate = tier?.cacheRead ?? rates.cacheRead
+        let outputRate = tier?.output ?? rates.output
+        let usd = (Double(input) * inputRate + read * readRate + Double(output) * outputRate) / 1_000_000
+        return usd * 100
     }
 }

@@ -47,6 +47,23 @@ struct CopilotUsageTests {
     }
 
     @Test
+    func tokenBillingOverageWithZeroUsageIsUnavailable() throws {
+        let data = Data(#"{"copilot_plan":"individual","token_based_billing":true,"quota_reset_date":"2026-12-01","quota_snapshots":{"premium_interactions":{"entitlement":1500,"remaining":1500,"quota_remaining":1500,"percent_remaining":100,"credits_used":0,"overage_count":100,"quota_id":"premium_interactions","unlimited":false,"token_based_billing":true},"chat":{"unlimited":true,"credits_used":0}}}"#.utf8)
+        let usage = try CopilotUsageFetcher.parse(data: data)
+        #expect(usage.windows.isEmpty)
+        #expect(usage.details.map(\.id) == ["copilot-status"])
+        #expect(usage.details.first?.value == AppLocalization.text("不可用", "Unavailable"))
+    }
+
+    @Test
+    func zeroUsageWithoutOverageKeepsThePremiumWindow() throws {
+        let data = Data(#"{"copilot_plan":"individual","token_based_billing":true,"quota_snapshots":{"premium_interactions":{"entitlement":1500,"remaining":1500,"percent_remaining":100,"credits_used":0,"overage_count":0,"quota_id":"premium_interactions"}}}"#.utf8)
+        let usage = try CopilotUsageFetcher.parse(data: data)
+        #expect(usage.windows.map(\.label) == ["Premium"])
+        #expect(usage.details.map(\.id) == ["credits-used"])
+    }
+
+    @Test
     func unknownQuotaKeyFallsBackToChat() throws {
         let data = Data(#"{"copilot_plan":"free","quota_snapshots":{"mystery":{"entitlement":100,"remaining":40,"percent_remaining":40,"quota_id":"mystery"}}}"#.utf8)
         let usage = try CopilotUsageFetcher.parse(data: data)

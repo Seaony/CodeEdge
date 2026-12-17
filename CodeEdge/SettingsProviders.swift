@@ -219,6 +219,7 @@ private struct ProviderConfigurationView: View {
     @State private var managementSecret: String
     @State private var secondarySecret: String
     @State private var stepFunManualToken: String
+    @State private var mistralAPIKey: String
     @State private var bedrockAuthMode: String
     @State private var bedrockProfile: String
     @State private var bedrockRegion: String
@@ -308,6 +309,7 @@ private struct ProviderConfigurationView: View {
             && storedStepFunManualToken.isEmpty
             ? secret
             : storedStepFunManualToken)
+        _mistralAPIKey = State(initialValue: providerID == "mistral" ? readSecret("api-key") : "")
         _deepSeekProfiles = State(initialValue: [])
         _credentialReadError = State(initialValue: readError)
         _saveMessage = State(initialValue: readError)
@@ -877,7 +879,9 @@ private struct ProviderConfigurationView: View {
             return "Poe API Key"
         }
         if descriptor.id.rawValue == "mistral" {
-            return copy.text("Cookie 标头或完整 cURL", "Cookie header or full cURL")
+            return configuration.source == .token
+                ? "Mistral API Key（MISTRAL_API_KEY）"
+                : copy.text("Cookie 标头或完整 cURL", "Cookie header or full cURL")
         }
         if descriptor.id.rawValue == "qoder" {
             return copy.text("Cookie 标头或完整 cURL", "Cookie header or full cURL")
@@ -1029,9 +1033,11 @@ private struct ProviderConfigurationView: View {
                 : copy.text("手动 Cookie", "Manual Cookie")
         }
         if descriptor.id.rawValue == "mistral" {
-            return source == .automatic
-                ? copy.text("自动导入浏览器 Cookie", "Automatic browser cookies")
-                : copy.text("手动 Cookie", "Manual Cookie")
+            return switch source {
+            case .automatic: copy.text("自动导入浏览器 Cookie", "Automatic browser cookies")
+            case .token: copy.text("API Key（额度）", "API key (allowances)")
+            default: copy.text("手动 Cookie", "Manual Cookie")
+            }
         }
         if descriptor.id.rawValue == "qoder" {
             return source == .automatic
@@ -1131,7 +1137,7 @@ private struct ProviderConfigurationView: View {
         }
         if descriptor.id.rawValue == "abacus" { return configuration.source == .cookie }
         if descriptor.id.rawValue == "googledeveloper" { return configuration.source == .cookie }
-        if descriptor.id.rawValue == "mistral" { return configuration.source == .cookie }
+        if descriptor.id.rawValue == "mistral" { return configuration.source == .cookie || configuration.source == .token }
         if descriptor.id.rawValue == "qoder" { return configuration.source == .cookie }
         if descriptor.id.rawValue == "longcat" { return configuration.source == .cookie }
         if descriptor.id.rawValue == "zoommate" { return configuration.source == .cookie }
@@ -1275,6 +1281,9 @@ private struct ProviderConfigurationView: View {
                     key: "manual-token"
                 )
             }
+            if descriptor.id.rawValue == "mistral" {
+                try store.preferences.setAuxiliarySecret(mistralAPIKey, for: descriptor.id, key: "api-key")
+            }
             store.preferences.update(configuration)
             saveMessage = copy.text("已保存", "Saved")
             return true
@@ -1290,6 +1299,9 @@ private struct ProviderConfigurationView: View {
         }
         if descriptor.id.rawValue == "siliconflow", configuration.source == .cookie {
             return $secondarySecret
+        }
+        if descriptor.id.rawValue == "mistral", configuration.source == .token {
+            return $mistralAPIKey
         }
         return $secret
     }

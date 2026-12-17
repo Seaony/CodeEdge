@@ -1252,17 +1252,56 @@ nonisolated enum MiniMaxUsageFetcher {
         base64 += String(repeating: "=", count: (4 - base64.count % 4) % 4)
         guard let data = Data(base64Encoded: base64),
               let claims = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        for key in ["group_id", "groupId", "groupID", "gid", "tenant_id", "tenantId", "org_id", "orgId"] {
-            if let value = string(claims[key]) { return longestDigitSequence(value) ?? value }
-        }
-        for (key, value) in claims where key.lowercased().contains("group") {
-            if let value = string(value) { return longestDigitSequence(value) ?? value }
+        for key in groupIDKeys + ["gid", "tenant_id", "tenantId", "org_id", "orgId"] {
+            if let value = groupIDString(claims[key]) { return value }
         }
         return nil
     }
 
-    private static func groupID(in value: String) -> String? {
-        firstMatch(#"(?i)(?:groupId|group_id|GroupID)[^0-9]+([0-9]{4,})"#, in: value)
+    // 只认明确的键名，不再模糊匹配含 group 的键，避免误取组名和标志位
+    private static let groupIDKeys = ["GroupID", "group_id", "groupId", "groupID"]
+
+    static func groupID(in value: String) -> String? {
+        if let json = try? JSONSerialization.jsonObject(with: Data(value.utf8)) {
+            return groupID(inJSON: json)
+        }
+        for marker in ["groups\":[", "groupId\":\"", "group_id\":\""] {
+            guard let range = value.range(of: marker) else { continue }
+            if let match = longestDigitSequence(String(value[range.upperBound...].prefix(200))) { return match }
+        }
+        return nil
+    }
+
+    private static func groupID(inJSON value: Any) -> String? {
+        switch value {
+        case let dict as [String: Any]:
+            for key in groupIDKeys {
+                if let match = groupIDString(dict[key]) { return match }
+            }
+            for child in dict.values {
+                if let nested = groupID(inJSON: child) { return nested }
+            }
+        case let array as [Any]:
+            for child in array {
+                if let nested = groupID(inJSON: child) { return nested }
+            }
+        default:
+            break
+        }
+        return nil
+    }
+
+    // 数字 0/1 要保留，JSON 布尔值要排除
+    private static func groupIDString(_ value: Any?) -> String? {
+        switch value {
+        case let number as NSNumber:
+            return CFGetTypeID(number) == CFBooleanGetTypeID() ? nil : number.stringValue
+        case let text as String:
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        default:
+            return nil
+        }
     }
 
     private static func longestDigitSequence(_ value: String) -> String? {

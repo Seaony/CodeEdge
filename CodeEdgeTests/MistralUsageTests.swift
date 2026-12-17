@@ -46,7 +46,9 @@ struct MistralUsageTests {
 
     @Test
     func missingCurrencyStaysExplicitlyUnknown() throws {
-        let snapshot = try MistralUsageFetcher.parseUsage(data: Data("{}".utf8), updatedAt: Self.now)
+        let snapshot = try MistralUsageFetcher.parseUsage(
+            data: Data(#"{"completion":{"models":{}}}"#.utf8), updatedAt: Self.now
+        )
         #expect(snapshot.currency == "XXX")
         #expect(snapshot.currencySymbol == "¤")
         #expect(snapshot.totalCost == 0)
@@ -275,7 +277,7 @@ struct MistralUsageTests {
             }
         }
         MistralTestURLProtocol.handler = { _ in (429, Data()) }
-        await #expect(throws: MistralUsageError.apiError("HTTP 429")) {
+        await #expect(throws: MistralUsageError.httpStatus(429)) {
             _ = try await MistralUsageFetcher.fetchUsage(
                 cookieHeader: "ory_session_test=abc",
                 csrfToken: nil,
@@ -361,7 +363,7 @@ struct MistralUsageTests {
             MistralTestURLProtocol.location = nil
         }
 
-        await #expect(throws: MistralUsageError.apiError("HTTP 302")) {
+        await #expect(throws: MistralUsageError.httpStatus(302)) {
             _ = try await MistralUsageFetcher.fetchUsage(
                 cookieHeader: "ory_session_x=expired", csrfToken: nil, session: Self.session(), now: Self.now
             )
@@ -423,6 +425,149 @@ struct MistralUsageTests {
         #expect(usage.today?.tokens == 150)
         #expect(usage.today?.valueUSD == nil)
         #expect(usage.last30Days?.tokens == 170)
+    }
+
+    // MARK: API 额度模式与账单不可用
+
+    private nonisolated static let creditsJSON = #"{"wallet_amount":40,"ongoing_usage_balance":5,"currency":"EUR"}"#
+    private nonisolated static let header = "ory_session_test=synthetic; csrftoken=synthetic-csrf"
+
+    @Test
+    func apiModeReadsBudgetWithXAPIKeyAndNoCookies() async throws {
+        let recorder = MistralRequestRecorder()
+        MistralTestURLProtocol.handler = { request in
+            recorder.append(request)
+            return (200, Data("""
+            {"api_budget":{"usage_percentage":20,"initial_budget":100,"currency":"eur","reset_at":"2026-08-01T00:00:00Z"},
+             "vibe_budget":{"usage_percentage":37,"initial_budget":200,"currency":"EUR"}}
+            """.utf8))
+        }
+        defer { MistralTestURLProtocol.handler = nil }
+
+        let usage = try await MistralUsageFetcher.fetch(
+            credential: " fixture-key ", source: .token, session: Self.session(), now: Self.now
+        )
+        let request = try #require(recorder.requests.first)
+        #expect(recorder.requests.count == 1)
+        #expect(request.url == URL(string: "https://api.mistral.ai/v1/billing/budget"))
+        #expect(request.value(forHTTPHeaderField: "x-api-key") == "fixture-key")
+        #expect(request.value(forHTTPHeaderField: "Cookie") == nil)
+        #expect(usage.windows.map(\.id) == ["mistral-api-budget", "mistral-monthly-plan"])
+        #expect(usage.windows[0].usedFraction == 0.2)
+        #expect(usage.windows[0].resetsAt == ISO8601DateFormatter().date(from: "2026-08-01T00:00:00Z"))
+        #expect(usage.windows[1].usedFraction == 0.37)
+    }
+
+    @Test
+    func apiModeRejectsMissingKeyBadStatusAndEmptyBudget() async {
+        await #expect(throws: MistralUsageError.invalidAPIKey) {
+            _ = try await MistralUsageFetcher.fetch(credential: "", source: .token, session: Self.session())
+        }
+        MistralTestURLProtocol.handler = { _ in (401, Data()) }
+        await #expect(throws: MistralUsageError.invalidAPIKey) {
+            _ = try await MistralUsageFetcher.fetch(credential: "key", source: .token, session: Self.session())
+        }
+        MistralTestURLProtocol.handler = { _ in (200, Data(#"{"api_budget":{"usage_percentage":1,"initial_budget":0,"currency":"EUR"}}"#.utf8)) }
+        await #expect(throws: MistralUsageError.parseFailed("Missing budget")) {
+            _ = try await MistralUsageFetcher.fetch(credential: "key", source: .token, session: Self.session())
+        }
+        MistralTestURLProtocol.handler = nil
+    }
+
+    @Test(arguments: [200, 404, 410, 500])
+    func unavailableBillingKeepsSameSessionAllowanceAndCreditsWithoutInventingSpend(status: Int) async throws {
+        MistralTestURLProtocol.handler = { request in
+            switch (request.url?.host, request.url?.path) {
+            case ("admin.mistral.ai", "/api/billing/v2/usage"):
+                return (status, Data(#"{"detail":"unrelated"}"#.utf8))
+            case ("admin.mistral.ai", "/api/billing/credits"): return (200, Data(Self.creditsJSON.utf8))
+            case ("console.mistral.ai", _): return (200, Self.vibe(37))
+            default: throw URLError(.unsupportedURL)
+            }
+        }
+        defer { MistralTestURLProtocol.handler = nil }
+
+        let usage = try await MistralUsageFetcher.fetchFromSessions(
+            [.init(cookieHeader: Self.header, sourceLabel: nil)], session: Self.session(), now: Self.now
+        )
+        #expect(usage.windows.map(\.id) == ["mistral-monthly-plan"])
+        #expect(usage.windows.first?.usedFraction == 0.37)
+        #expect(usage.balance == "\(MistralUsageFetcher.currency(35, code: "EUR"))")
+        #expect(usage.details.map(\.id) == ["mistral-balance"])
+        #expect(usage.today == nil)
+        #expect(usage.last30Days == nil)
+    }
+
+    @Test
+    func creditBalanceAloneSurvivesWhenConsoleAlsoFails() async throws {
+        MistralTestURLProtocol.handler = { request in
+            request.url?.path == "/api/billing/credits"
+                ? (200, Data(Self.creditsJSON.utf8))
+                : (502, Data())
+        }
+        defer { MistralTestURLProtocol.handler = nil }
+        let snapshot = try await MistralUsageFetcher.fetchSnapshot(
+            cookieHeader: Self.header, session: Self.session(), now: Self.now
+        )
+        #expect(snapshot.billingUnavailable)
+        #expect(snapshot.vibeUsage == nil)
+        #expect(snapshot.credits?.availableAmount == 35)
+    }
+
+    @Test
+    func nothingRecoverableKeepsOriginalBillingError() async {
+        let recorder = MistralRequestRecorder()
+        MistralTestURLProtocol.handler = { request in
+            recorder.append(request)
+            return request.url?.path == "/api/billing/v2/usage" ? (404, Data()) : (500, Data())
+        }
+        defer {
+            MistralTestURLProtocol.handler = nil
+            #expect(recorder.requests.allSatisfy { $0.url?.host == "admin.mistral.ai" })
+        }
+        await #expect(throws: MistralUsageError.httpStatus(404)) {
+            _ = try await MistralUsageFetcher.fetchSnapshot(
+                cookieHeader: Self.header, session: Self.session(), now: Self.now
+            )
+        }
+    }
+
+    @Test
+    func rejectedSessionOnCreditsStillRotatesInsteadOfShowingBillingError() async {
+        MistralTestURLProtocol.handler = { request in
+            request.url?.path == "/api/billing/v2/usage" ? (404, Data()) : (401, Data())
+        }
+        defer { MistralTestURLProtocol.handler = nil }
+        await #expect(throws: MistralUsageError.invalidCredentials) {
+            _ = try await MistralUsageFetcher.fetchSnapshot(
+                cookieHeader: Self.header, session: Self.session(), now: Self.now
+            )
+        }
+    }
+
+    @Test
+    func apiModeNeverFallsBackToSavedCookieAndCookieModeNeverUsesAPIKey() {
+        let cookie = "ory_session_test=abc"
+        // 已存 Cookie 不能当成 x-api-key，也不能盖过环境变量里的 Key
+        #expect(MistralUsageFetcher.credential(source: .token, cookie: cookie, apiKey: "", environment: "env-key") == "env-key")
+        #expect(MistralUsageFetcher.credential(source: .token, cookie: cookie, apiKey: "saved-key", environment: "env-key") == "saved-key")
+        #expect(MistralUsageFetcher.credential(source: .token, cookie: cookie, apiKey: "", environment: "") == "")
+        #expect(MistralUsageFetcher.credential(source: .cookie, cookie: cookie, apiKey: "saved-key", environment: "env-key") == cookie)
+        #expect(MistralUsageFetcher.credential(source: .cookie, cookie: "", apiKey: "saved-key", environment: "env-key") == "")
+    }
+
+    @Test(arguments: [401, 403, 429])
+    func authAndRateLimitFailuresDoNotRequestSupplementalData(status: Int) async {
+        let recorder = MistralRequestRecorder()
+        MistralTestURLProtocol.handler = { request in
+            recorder.append(request)
+            return (status, Data())
+        }
+        defer { MistralTestURLProtocol.handler = nil }
+        _ = try? await MistralUsageFetcher.fetchSnapshot(
+            cookieHeader: Self.header, session: Self.session(), now: Self.now
+        )
+        #expect(recorder.requests.map { $0.url?.path } == ["/api/billing/v2/usage"])
     }
 
     private nonisolated static func session() -> URLSession {
