@@ -773,6 +773,12 @@ private struct ProviderConfigurationView: View {
         if descriptor.id.rawValue == "tripo" {
             return "Tripo API Key"
         }
+        if descriptor.id.rawValue == "meshy" {
+            return "Meshy API Key"
+        }
+        if descriptor.id.rawValue == "morse" {
+            return "Morse API Key"
+        }
         if descriptor.id.rawValue == "chatbox" {
             return "Chatbox AI License Key"
         }
@@ -1084,6 +1090,9 @@ private struct ProviderConfigurationView: View {
             default: source.title(language: language)
             }
         }
+        if descriptor.id.rawValue == "higgsfield", source == .account {
+            return copy.text("Higgsfield 命令行登录", "Higgsfield CLI session")
+        }
         if descriptor.id.rawValue == "grok" {
             return switch source {
             case .automatic: copy.text("自动", "Auto")
@@ -1143,6 +1152,7 @@ private struct ProviderConfigurationView: View {
         if descriptor.id.rawValue == "zoommate" { return configuration.source == .cookie }
         if descriptor.id.rawValue == "notion" { return configuration.source == .cookie }
         if descriptor.id.rawValue == "wayfinder" { return false }
+        if descriptor.id.rawValue == "higgsfield" { return false }
         if descriptor.id.rawValue == "doubao" { return configuration.source != .command }
         if descriptor.id.rawValue == "grok" { return configuration.source != .account }
         return true

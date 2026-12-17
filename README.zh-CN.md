@@ -6,7 +6,7 @@
 
 ### 用到极限，心里有数。
 
-**Codex、Claude、Cursor、Gemini、Copilot、Kiro 等 100 多个服务，固定在屏幕边缘。**<br>
+**Codex、Claude、Grok Build、Gemini、Copilot、Kiro 等 100 多个服务，固定在屏幕边缘。**<br>
 剩余额度、重置时间、今日 Token 和预估花费，<br>
 不用再打开任何一个控制台。
 
@@ -51,7 +51,7 @@ CodeEdge 把这些都收进屏幕边缘的一条细栏里：
 <table>
 <tr><td>
 
-Codex · Claude · Claude Platform · Cursor · Gemini · Antigravity · Copilot · Kiro · xKiro · Windsurf · Amp · Augment · Devin · Droid · JetBrains AI · Zed · Warp · Qoder · Trae CN · CodeRabbit · Codebuff · Command Code · ClinePass · OpenCode · OpenCode Go · Kilo · Muse Code · Pi · WorkBuddy · Raycast · OpenAI · Azure OpenAI · AWS Bedrock · Vertex AI · OpenRouter · DeepSeek · Mistral · Grok · xAI · Groq · Perplexity · Kimi Code · Moonshot · z.ai / GLM · MiniMax · Alibaba · Alibaba Token Plan · Qwen Cloud · Doubao · Xiaomi MiMo · StepFun · LongCat · Fireworks · DeepInfra · Hugging Face · Replicate · fal · Venice · Chutes · Synthetic · Ollama · Poe · T3 Chat · Manus · Notion AI · Sakana AI · Abacus AI · ElevenLabs · Deepgram · Soniox · Tavily · Exa · Linkup · Parallel · Vercel AI Gateway · v0 · LiteLLM · LLM Proxy · ZenMux · ClawRouter · Wayfinder · Bifrost · sub2api · Neuralwatt · Atlas Cloud · Langdock · IBM Bob · GitKraken AI · Nous Portal · Charm Hyper · Chatbox AI · Future AGI · Munito · OpenDesign · abliteration.ai · SiliconFlow · Tripo · 以及更多
+Codex · Claude · Claude Platform · Grok Build · Gemini · Antigravity · Copilot · Kiro · xKiro · Windsurf · Amp · Augment · Devin · Droid · JetBrains AI · Zed · Warp · Qoder · Trae CN · CodeRabbit · Codebuff · Command Code · ClinePass · OpenCode · OpenCode Go · Kilo · Muse Code · Pi · WorkBuddy · Raycast · OpenAI · Azure OpenAI · AWS Bedrock · Vertex AI · OpenRouter · DeepSeek · Mistral · Grok · xAI · Groq · Perplexity · Kimi Code · Moonshot · z.ai / GLM · MiniMax · Alibaba · Alibaba Token Plan · Qwen Cloud · Doubao · Xiaomi MiMo · StepFun · LongCat · Fireworks · DeepInfra · Hugging Face · Replicate · fal · Venice · Chutes · Synthetic · Ollama · Poe · T3 Chat · Manus · Notion AI · Sakana AI · Abacus AI · ElevenLabs · Deepgram · Soniox · Tavily · Exa · Linkup · Parallel · Vercel AI Gateway · v0 · LiteLLM · LLM Proxy · ZenMux · ClawRouter · Wayfinder · Bifrost · sub2api · Neuralwatt · Atlas Cloud · Langdock · IBM Bob · GitKraken AI · Nous Portal · Charm Hyper · Chatbox AI · Future AGI · Munito · OpenDesign · abliteration.ai · SiliconFlow · Tripo · Meshy · Morse · Higgsfield · 以及更多
 
 </td></tr>
 </table>

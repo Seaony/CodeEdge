@@ -4,6 +4,16 @@ import Testing
 
 struct CursorUsageTests {
     @Test
+    func displayNameIsGrokBuildWhilePersistentIDStaysCursor() throws {
+        let descriptor = try #require(ProviderCatalog.byID[ProviderID(rawValue: "cursor")])
+        #expect(descriptor.id.rawValue == "cursor")
+        #expect(descriptor.name == "Grok Build")
+        #expect(descriptor.shortName == "Grok Build")
+        #expect(descriptor.environmentKeys == ["CURSOR_TOKEN"])
+        #expect(CursorUsageError.appSessionExpired.errorDescription?.contains("Grok Build") == true)
+    }
+
+    @Test
     func parsesUsageSummaryPercentFieldsAsPercentUnits() throws {
         let data = Data("""
         {

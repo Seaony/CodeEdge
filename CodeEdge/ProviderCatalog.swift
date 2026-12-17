@@ -22,7 +22,7 @@ enum ProviderCatalog {
         item("azureopen" + lowerLetterPair, "Azure Open" + letterPair, "Status", "Deployment", .spend, [.token], ["AZURE_OPEN" + letterPair + "_API_KEY"], "cloud", 0.55),
         item("claude", "Claude", "Session", "Weekly", .quota, [.account, .token, .cookie, .command], ["ANTHROPIC_ADMIN_KEY", "ANTHROPIC_ADMIN_API_KEY"], "sun.max", 0.04, true),
         item("clinepass", "ClinePass", "5-hour", "Weekly", .quota, [.token], ["CLINE_API_KEY", "CLINEPASS_API_KEY"], "c.circle", 0.08),
-        item("cursor", "Cursor", "Total", "Cursor", .quota, [.account, .cookie, .token], ["CURSOR_TOKEN"], "cursorarrow.rays", 0.10),
+        item("cursor", "Grok Build", "Total", "Cursor", .quota, [.account, .cookie, .token], ["CURSOR_TOKEN"], "cursorarrow.rays", 0.10),
         item("opencode", "OpenCode", "5-hour", "Weekly", .quota, [.cookie], ["OPENCODE_COOKIE"], "chevron.left.forwardslash.chevron.right", 0.12),
         item("opencodego", "OpenCode Go", "5-hour", "Weekly", .quota, [.token, .cookie], ["OPENCODE_API_KEY"], "figure.run", 0.14),
         item("alibaba", "Alibaba", "5-hour", "Weekly", .quota, [.token, .cookie], ["ALIBABA_CODING_PLAN_API_KEY", "ALIBABA_QWEN_API_KEY", "DASHSCOPE_API_KEY", "ALIBABA_CODING_PLAN_COOKIE"], "a.circle", 0.16),
@@ -145,6 +145,9 @@ enum ProviderCatalog {
         item("traecn", "Trae CN", "Usage", "Credits", .credits, [.cookie], [], "t.square", 0.63),
         item("trustedrouter", "TrustedRouter", "Limit", "Usage", .spend, [.token], ["TRUSTEDROUTER_API_KEY"], "network", 0.41),
         item("googledeveloper", "Google Developer Program", "Cloud credits", "Balance", .credits, [.cookie], [], "cloud", 0.61),
+        item("meshy", "Meshy", "Credits", "Credits", .credits, [.token], ["MESHY_API_KEY"], "m.circle", 0.24),
+        item("morse", "Morse", "Limit", "Usage", .spend, [.token], ["MORSE_API_KEY"], "m.square", 0.60),
+        item("higgsfield", "Higgsfield", "Credits", "Credits", .credits, [.account], [], "h.circle", 0.19),
         item("pi", "Pi", "Today", "30 days", .tokens, [], [], "p.square", 0.55),
     ]
 

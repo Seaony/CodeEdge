@@ -1179,6 +1179,15 @@ actor UsageCollector: UsageCollecting {
                 allowBrowserImport: allowBrowserCookieImport
             )
         }
+        if descriptor.id.rawValue == "meshy" {
+            return try await MeshyUsageFetcher.fetch(apiKey: secret.isEmpty ? nil : secret, session: session)
+        }
+        if descriptor.id.rawValue == "morse" {
+            return try await MorseUsageFetcher.fetch(apiKey: secret.isEmpty ? nil : secret, session: session)
+        }
+        if descriptor.id.rawValue == "higgsfield" {
+            return try await HiggsfieldUsageFetcher.fetch(session: session)
+        }
         if descriptor.id.rawValue == "tripo" {
             return try await TripoUsageFetcher.fetch(apiKey: secret.isEmpty ? nil : secret, session: session)
         }

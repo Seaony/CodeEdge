@@ -6,8 +6,8 @@ nonisolated enum CursorUsageError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         AppLocalization.text(
-            "Cursor 应用的登录已过期，请打开 Cursor 重新登录，或在浏览器登录 cursor.com 后重新填写 Cookie。",
-            "Cursor app session expired. Open Cursor to sign in again, or sign in to cursor.com in your browser and update the cookie."
+            "Grok Build 应用的登录已过期，请打开 Grok Build 重新登录，或在浏览器登录 cursor.com 后重新填写 Cookie。",
+            "Grok Build app session expired. Open Grok Build to sign in again, or sign in to cursor.com in your browser and update the cookie."
         )
     }
 }
