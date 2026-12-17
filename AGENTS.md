@@ -32,10 +32,13 @@ CodeEdge 是使用 SwiftUI 与 AppKit 构建的原生 macOS 应用，用悬浮�
 
 ## 实现约束
 
+- 改代码前先读 @LESSONS.md：以前做过又返工的事和由此得出的规则。怎么记、怎么计数和升级，写在它的开头。
 - 只修改当前需求涉及的代码，不顺带重构或格式化无关文件。
 - Provider 额度、账号等级和重置时间应与参考仓库 CodexBar 的实现逻辑对齐，查阅其中 `Sources/CodexBarCore/Providers/` 下对应 Provider 的代码；可以使用其依赖的开源库，但禁止把 CodexBar 本身作为依赖。
 - 不得从聊天内容、代码文本或任意包含百分号的日志中推断额度；额度必须来自对应 Provider 的可靠数据源。
 - 本地日志只用于可验证的 Token 用量与金额统计，不得伪造成 Provider 额度。
+- 读取或解析失败就是「不知道」，不能当成 0、空或没变：额度接口解析失败、钥匙串读不到凭据，不能当成额度为 0 或已用完；要么保留上一次的缓存并标成不可用，要么明确显示失败。
+- 改偏好、缓存、钥匙串迁移或默认值时，测试要带着用户自己设过的值（Provider 配置、已存的凭据）跑，确认不会被覆盖或丢掉。
 - 所有新增界面文案必须同时适配简体中文和英文。
 - 所有界面改动必须同时适配深色、浅色和系统外观模式，并复用现有颜色与组件。
 - 交互控件需要保持现有 hover、指针和按压反馈。
@@ -62,6 +65,8 @@ xcodebuild \
 /tmp/CodeEdgeDerivedData/Build/Products/Debug/CodeEdge.app
 ```
 
+- 修 Bug 补的测试，要把旧代码临时放回去，用上面的 `test` 命令（`xcodebuild test -project CodeEdge.xcodeproj -scheme CodeEdge -destination 'platform=macOS' -derivedDataPath /tmp/CodeEdgeDerivedData`）跑一遍，亲眼看到它失败（断言失败才算，编译错误或被跳过不算），汇报里写明失败信息，再恢复修复确认通过。
 - 每次完成代码修改后，重新启动上述最新 Debug 构建供用户检查。
 - 可以用 UI 自动化做测试和视觉验收，但只能用不占用真实鼠标和键盘焦点的后台方式（如 cua-driver 按元素操作、发给指定进程的事件、虚拟机里的独立连接），不能移动用户的光标或抢前台焦点。
-- commit、push 和发布新版本不用逐次征求用户确认（但遵守全局推送授权规则）：改动验证通过推上 `origin/master` 后，正式发版通过推送注释标签 `git tag -a v<版本号> -m "CodeEdge <版本号>" && git push origin v<版本号>` 触发 Mac mini Runner（临时更新提示写进标签说明正文 `-m "CodeEdge <版本号>" -m "临时提示"`；试跑用 `gh workflow run release.yml --ref master -f version=<版本号>`，加 `-f dry_run=false` 则只由云端在 master 最新提交上替你打标签，发版仍由标签运行完成），并用 `gh run watch <标签运行的 run_id> --exit-status` 盯到成功且核实线上 Release 后再汇报；超时或断网直接 `gh run rerun <run_id>`，绝不回退本地发版。
+- 一次任务里有几件互不相干的改动，就分成几个提交。
+- commit、push 和发布新版本不用逐次征求用户确认（但遵守全局推送授权规则）：改动验证通过推上 `origin/master` 后，正式发版前先按 `LESSONS.md` 开头的办法，把上一个标签以来的提交扫一遍，补记漏掉的返工，再通过推送注释标签 `git tag -a v<版本号> -m "CodeEdge <版本号>" && git push origin v<版本号>` 触发 Mac mini Runner（临时更新提示写进标签说明正文 `-m "CodeEdge <版本号>" -m "临时提示"`；试跑用 `gh workflow run release.yml --ref master -f version=<版本号>`，加 `-f dry_run=false` 则只由云端在 master 最新提交上替你打标签，发版仍由标签运行完成），并用 `gh run watch <标签运行的 run_id> --exit-status` 盯到成功且核实线上 Release 后再汇报；超时或断网直接 `gh run rerun <run_id>`，绝不回退本地发版。
