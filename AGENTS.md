@@ -64,4 +64,4 @@ xcodebuild \
 
 - 每次完成代码修改后，重新启动上述最新 Debug 构建供用户检查。
 - 可以用 UI 自动化做测试和视觉验收，但只能用不占用真实鼠标和键盘焦点的后台方式（如 cua-driver 按元素操作、发给指定进程的事件、虚拟机里的独立连接），不能移动用户的光标或抢前台焦点。
-- commit、push 和发布新版本不用逐次征求用户确认（但遵守全局推送授权规则）：改动验证通过推上 `origin/master` 后，正式发版通过推送注释标签 `git tag -a v<版本号> -m "CodeEdge <版本号>" && git push origin v<版本号>` 触发 Mac mini Runner（试跑或附临时 `release_note` 用 `gh workflow run release.yml --ref master -f version=<版本号> -f dry_run=<true|false>`），并用 `gh run watch <run_id> --exit-status` 盯到成功且核实线上 Release 后再汇报；超时或断网直接 `gh run rerun <run_id>`，绝不回退本地发版。
+- commit、push 和发布新版本不用逐次征求用户确认（但遵守全局推送授权规则）：改动验证通过推上 `origin/master` 后，正式发版通过推送注释标签 `git tag -a v<版本号> -m "CodeEdge <版本号>" && git push origin v<版本号>` 触发 Mac mini Runner（临时更新提示写进标签说明正文 `-m "CodeEdge <版本号>" -m "临时提示"`；试跑用 `gh workflow run release.yml --ref master -f version=<版本号>`，加 `-f dry_run=false` 则只由云端在 master 最新提交上替你打标签，发版仍由标签运行完成），并用 `gh run watch <标签运行的 run_id> --exit-status` 盯到成功且核实线上 Release 后再汇报；超时或断网直接 `gh run rerun <run_id>`，绝不回退本地发版。

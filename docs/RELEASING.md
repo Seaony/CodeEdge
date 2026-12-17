@@ -2,14 +2,14 @@
 
 CodeEdge 使用 Sparkle 进行应用内更新，更新文件托管在 GitHub Releases。发布版本用 Developer ID 签名并经过 Apple 公证，用户下载后可以直接打开。
 
-CodeEdge 正式发版已迁移至局域网 Mac mini 的 GitHub Self-hosted Runner（`.github/workflows/release.yml` → 私有中心仓 `Seaony/mac-release-hub`），**不再在主力机本地构建或公证**；源码推上 `origin/master` 后推 `v<版本号>` 标签即可自动触发（试跑用 `gh workflow run release.yml --ref master -f version=<版本号> -f dry_run=true`）。CodeEdge 自己的差异写在 `scripts/release-config.sh`：用 `scripts/dmg/` 的配置打 DMG，用 `scripts/validate-release.sh` 检查产物。脚本依次：
+CodeEdge 正式发版已迁移至局域网 Mac mini 的 GitHub Self-hosted Runner（`.github/workflows/release.yml` → 私有中心仓 `Seaony/mac-release-hub`），**不再在主力机本地构建或公证**；源码推上 `origin/master` 后推 `v<版本号>` 标签即可自动触发（试跑用 `gh workflow run release.yml --ref master -f version=<版本号> -f dry_run=true`；手动加 `-f dry_run=false` 只是由云端替你打标签，发版仍由标签触发的运行完成）。CodeEdge 自己的差异写在 `scripts/release-config.sh`：用 `scripts/dmg/` 的配置打 DMG，用 `scripts/validate-release.sh` 检查产物。脚本依次：
 
 1. 检查分支、工作区、远端同步、GitHub 登录、签名证书、公证凭据、Sparkle 密钥和版本是否已发布。
 2. 按上一个正式 Release 的 `appcast.xml` 把 build number 加 1。
 3. 构建 `arm64` + `x86_64` 通用应用，用 Developer ID 由内到外逐个签名，开启 Hardened Runtime 并带时间戳。
 4. 用 `dmgbuild` 打 DMG 并签名，只把 DMG 交给 Apple 公证一次，通过后给 DMG 和应用装订票据。
 5. 用装订好的应用打 ZIP，生成 Release Notes 和带 EdDSA 签名的 `appcast.xml`。
-6. 推送版本标签，先建草稿 Release 上传 DMG、ZIP、`appcast.xml`，再正式发布，并核对线上更新源已指向新版本。
+6. 先建草稿 Release 上传 DMG、ZIP、`appcast.xml`，再正式发布，并核对线上更新源已指向新版本。
 
 应用固定读取以下更新源：
 
