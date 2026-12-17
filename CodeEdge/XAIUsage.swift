@@ -108,11 +108,24 @@ nonisolated enum XAIUsageFetcher {
     static func parseLiveRemaining(_ data: Data, balance: Double) -> Double? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let invoice = root["coreInvoice"] as? [String: Any],
-              let raw = invoice["amountAfterVat"] as? String,
+              let dueCents = signedCents(invoice["amountAfterVat"]) else { return nil }
+        // 应付发票里已有一部分被预付额度抵扣，这部分不能再算作待扣费用。
+        var prepaidUsedCents = 0.0
+        if let rawUsed = invoice["prepaidCreditsUsed"], !(rawUsed is NSNull) {
+            guard let used = signedCents((rawUsed as? [String: Any])?["val"]) else { return nil }
+            prepaidUsedCents = used
+        }
+        let pending = dueCents - prepaidUsedCents
+        guard abs(pending) <= 9_007_199_254_740_991 else { return nil }
+        return balance - pending / 100
+    }
+
+    private static func signedCents(_ value: Any?) -> Double? {
+        guard let raw = value as? String,
               raw.range(of: #"^-?\d+$"#, options: .regularExpression) != nil,
               let cents = Double(raw), cents.isFinite,
               abs(cents) <= 9_007_199_254_740_991 else { return nil }
-        return balance - cents / 100
+        return cents
     }
 
     static func parseHistory(_ data: Data) throws -> (daily: [DailySpend], partial: Bool) {

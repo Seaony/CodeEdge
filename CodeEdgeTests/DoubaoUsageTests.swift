@@ -174,12 +174,48 @@ struct DoubaoUsageTests {
         #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
         let body = try #require(request.httpBody)
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
-        #expect(json["model"] as? String == "doubao-seed-2.0-code")
+        #expect(json["model"] as? String == "ark-code-latest")
         #expect(json["max_tokens"] as? Int == 1)
         #expect(recorder.requests.count == 1)
         #expect(usage.windows.map(\.id) == ["doubao-requests"])
         #expect(usage.windows.first?.usedFraction == 0.25)
         #expect(usage.windows.first?.resetsAt == now.addingTimeInterval(9_000))
+    }
+
+    @Test
+    func apiKeyProbeUsesCodingPlanAliasInsteadOfRetiredModels() async throws {
+        let recorder = DoubaoRequestRecorder()
+        DoubaoTestURLProtocol.handler = { request in
+            recorder.append(request)
+            let body = request.httpBody ?? request.httpBodyStream.map { stream in
+                stream.open()
+                defer { stream.close() }
+                var data = Data()
+                var buffer = [UInt8](repeating: 0, count: 1024)
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    if count <= 0 { break }
+                    data.append(buffer, count: count)
+                }
+                return data
+            } ?? Data()
+            let model = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["model"] as? String
+            guard model == "ark-code-latest" else {
+                return DoubaoTestResponse(status: 404, headers: [:], body: #"{"error":{"code":"UnsupportedModel"}}"#)
+            }
+            return DoubaoTestResponse(
+                status: 200,
+                headers: ["x-ratelimit-limit-requests": "1000", "x-ratelimit-remaining-requests": "750"],
+                body: "{}"
+            )
+        }
+        defer { DoubaoTestURLProtocol.handler = nil }
+
+        let usage = try await DoubaoUsageFetcher.fetch(
+            credential: "ark-key", source: .token, session: Self.session(), environment: [:]
+        )
+        #expect(usage.windows.first?.usedFraction == 0.25)
+        #expect(recorder.requests.count == 1)
     }
 
     @Test

@@ -112,59 +112,141 @@ enum ClaudeWebUsageFetcher {
             throw UsageCollectionError.unreadableResponse
         }
         let requested = organizationID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let organization = if requested.isEmpty {
-            organizations.first(where: { $0.capabilities?.contains(where: { $0.lowercased() == "chat" }) == true })
-                ?? organizations.first(where: { Set(($0.capabilities ?? []).map { $0.lowercased() }) != ["api"] })
-                ?? organizations.first
+        let candidates: [ClaudeWebOrganization]
+        if requested.isEmpty {
+            func hasChat(_ organization: ClaudeWebOrganization) -> Bool {
+                organization.capabilities?.contains(where: { $0.lowercased() == "chat" }) == true
+            }
+            func isAPIOnly(_ organization: ClaudeWebOrganization) -> Bool {
+                organization.capabilities?.contains(where: { $0.lowercased() == "api" }) == true
+            }
+            let eligible = organizations.filter(hasChat)
+                + organizations.filter { !hasChat($0) && !isAPIOnly($0) }
+            var seen = Set<String>()
+            let unique = eligible.filter { seen.insert($0.uuid).inserted }
+            candidates = unique.isEmpty ? Array(organizations.prefix(1)) : Array(unique.prefix(5))
         } else {
-            organizations.first(where: { $0.uuid == requested })
+            candidates = organizations.filter { $0.uuid == requested }
         }
-        guard let organization else { throw UsageCollectionError.unreadableResponse }
+        guard var organization = candidates.first else { throw UsageCollectionError.unreadableResponse }
+        var (usage, rateLimited) = try await organizationUsage(
+            organization, sessionKey: sessionKey, descriptor: descriptor, session: session
+        )
+        // 个人 Free 组织额度为空时，在 5 秒预算内依次试后面的组织（如 Team）；429 立即停下并保留首个结果。
+        if usage.state == .unavailable, !rateLimited, candidates.count > 1 {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            for candidate in candidates.dropFirst() {
+                try Task.checkCancellation()
+                guard ContinuousClock.now < deadline else { break }
+                do {
+                    let next = try await organizationUsage(
+                        candidate, sessionKey: sessionKey, descriptor: descriptor,
+                        session: session, deadline: deadline
+                    )
+                    if next.usage.state != .unavailable {
+                        organization = candidate
+                        usage = next.usage
+                        break
+                    }
+                    if next.rateLimited { break }
+                } catch UsageCollectionError.requestFailed(429) {
+                    break
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if (error as? URLError)?.code == .cancelled { throw error }
+                }
+            }
+        }
+        guard usage.state != .unavailable else { return usage }
+        do {
+            let accountData = try await get(
+                URL(string: "https://claude.ai/api/account")!,
+                sessionKey: sessionKey,
+                session: session
+            )
+            usage.plan = accountPlan(from: accountData, organizationID: organization.uuid)
+        } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                throw error
+            }
+        }
+        return usage
+    }
+
+    // 单个组织的用量、消费上限和预付余额；没有任何额度数据时返回 unavailable。
+    private static func organizationUsage(
+        _ organization: ClaudeWebOrganization,
+        sessionKey: String,
+        descriptor: ProviderDescriptor,
+        session: URLSession,
+        deadline: ContinuousClock.Instant? = nil
+    ) async throws -> (usage: ProviderUsage, rateLimited: Bool) {
+        // 预算耗尽返回 nil：可选账单请求直接跳过，不丢已取得的额度。
+        func timeout(_ base: TimeInterval) -> TimeInterval? {
+            guard let deadline else { return base }
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { return nil }
+            let seconds = Double(remaining.components.seconds)
+                + Double(remaining.components.attoseconds) / 1e18
+            return min(base, seconds)
+        }
         let usageURL = URL(
             string: "https://claude.ai/api/organizations/\(organization.uuid)/usage"
         )!
-        let usageData = try await get(usageURL, sessionKey: sessionKey, session: session)
+        guard let usageTimeout = timeout(15) else { throw URLError(.timedOut) }
+        let usageData = try await get(
+            usageURL, sessionKey: sessionKey, session: session, timeout: usageTimeout
+        )
         let parsedUsage = try? UsageParser.parse(usageData, descriptor: descriptor, claudeWeb: true)
         var cost = parsedUsage?.providerCost
-        if cost == nil,
-           let extra = try await supplementalJSON(
-               organizationID: organization.uuid, path: "overage_spend_limit",
-               sessionKey: sessionKey, session: session
-           ),
-           extra["is_enabled"] as? Bool == true,
-           let used = number(extra["used_credits"]),
-           let limit = number(extra["monthly_credit_limit"]),
-           let currency = extra["currency"] as? String,
-           !currency.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            cost = ProviderCostSummary(
-                used: used / 100, limit: limit / 100, currencyCode: currency,
-                period: AppLocalization.text("每月消费上限", "Monthly cap"), balance: nil
-            )
-        }
         var balance: String?
-        if let prepaid = try await supplementalJSON(
-            organizationID: organization.uuid, path: "prepaid/credits",
-            sessionKey: sessionKey, session: session, timeout: 2
-        ),
-           let amount = number(prepaid["amount"]),
-           let currency = prepaid["currency"] as? String {
-            let code = currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            if !code.isEmpty {
-                balance = String(format: "%.2f %@", amount / 100, code)
-                if cost?.currencyCode.caseInsensitiveCompare(code) == .orderedSame {
-                    cost?.balance = amount / 100
+        var rateLimited = false
+        // 账单接口 429 时停止后续账单请求，并通知调用方不再探测其他组织。
+        do {
+            if cost == nil,
+               let overageTimeout = timeout(15),
+               let extra = try await supplementalJSON(
+                   organizationID: organization.uuid, path: "overage_spend_limit",
+                   sessionKey: sessionKey, session: session, timeout: overageTimeout
+               ),
+               extra["is_enabled"] as? Bool == true,
+               let used = number(extra["used_credits"]),
+               let limit = number(extra["monthly_credit_limit"]),
+               let currency = extra["currency"] as? String,
+               !currency.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                cost = ProviderCostSummary(
+                    used: used / 100, limit: limit / 100, currencyCode: currency,
+                    period: AppLocalization.text("每月消费上限", "Monthly cap"), balance: nil
+                )
+            }
+            if let prepaidTimeout = timeout(2),
+               let prepaid = try await supplementalJSON(
+                organizationID: organization.uuid, path: "prepaid/credits",
+                sessionKey: sessionKey, session: session, timeout: prepaidTimeout
+            ),
+               let amount = number(prepaid["amount"]),
+               let currency = prepaid["currency"] as? String {
+                let code = currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                if !code.isEmpty {
+                    balance = String(format: "%.2f %@", amount / 100, code)
+                    if cost?.currencyCode.caseInsensitiveCompare(code) == .orderedSame {
+                        cost?.balance = amount / 100
+                    }
                 }
             }
+        } catch UsageCollectionError.requestFailed(429) {
+            rateLimited = true
         }
         guard parsedUsage != nil || cost != nil || balance != nil else {
             // 接口正常回了 JSON 只是没有任何额度窗口时，说明账号没有额度数据，而不是解析失败。
             guard (try? JSONSerialization.jsonObject(with: usageData)) is [String: Any] else {
                 throw UsageCollectionError.unreadableResponse
             }
-            return ProviderUsage(
+            return (ProviderUsage(
                 id: descriptor.id, state: .unavailable, windows: [], updatedAt: Date(),
                 message: AppLocalization.text("当前账号未提供额度数据", "Limits not available")
-            )
+            ), rateLimited)
         }
         var usage = parsedUsage ?? ProviderUsage(
             id: descriptor.id, state: .ready, windows: [], updatedAt: Date()
@@ -184,19 +266,7 @@ enum ClaudeWebUsageFetcher {
                 detail: String(format: "%.2f / %.2f %@", cost.used, cost.limit, cost.currencyCode)
             )]
         }
-        do {
-            let accountData = try await get(
-                URL(string: "https://claude.ai/api/account")!,
-                sessionKey: sessionKey,
-                session: session
-            )
-            usage.plan = accountPlan(from: accountData, organizationID: organization.uuid)
-        } catch {
-            if error is CancellationError || (error as? URLError)?.code == .cancelled {
-                throw error
-            }
-        }
-        return usage
+        return (usage, rateLimited)
     }
 
     static func accountPlan(from data: Data, organizationID: String) -> String? {
@@ -239,6 +309,7 @@ enum ClaudeWebUsageFetcher {
             )
             return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         } catch {
+            if case UsageCollectionError.requestFailed(429) = error { throw error }
             if error is CancellationError || (error as? URLError)?.code == .cancelled {
                 throw error
             }

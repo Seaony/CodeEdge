@@ -104,6 +104,71 @@ struct LocalDailyUsageScannerTests {
         #expect(abs(cost - expected) < 1e-10)
     }
 
+    @Test(arguments: ["standard", "priority"])
+    func astra63BundledPricingCoversStandardAndFast(tier: String) async throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date()
+        try writePricedSession(model: "gpt-6.3-astra", input: 300_000, now: now, home: home)
+        if tier == "priority" {
+            try writeTurnLog(
+                "turn_id=priced websocket request: {\"type\":\"response.create\",\"model\":\"gpt-6.3-astra\",\"service_tier\":\"priority\"}",
+                now: now, home: home
+            )
+        }
+        let usage = await scan(LocalDailyUsageScanner(cacheDirectory: home.appending(path: "cache")), provider: "codex", home: home, now: now)
+        // 超过 272K：整个请求按长上下文价，输入和缓存 2 倍、输出 1.5 倍
+        let inputCost = Double(300_000 - 110_000) * 8e-6 + 100_000 * 4e-7 + 10_000 * 1e-5
+        let expected = (inputCost * 2 + 1_000 * 4e-5 * 1.5) * (tier == "priority" ? 2 : 1)
+        #expect(abs(try #require(usage?.today?.valueUSD) - expected) < 1e-10)
+    }
+
+    @Test
+    func astra63UltrafastStaysUnpriced() async throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date()
+        let iso = ISO8601DateFormatter().string(from: now.addingTimeInterval(-60))
+        try writeLines([
+            ["type": "session_meta", "payload": ["id": "ultra"]],
+            ["type": "event_msg", "timestamp": iso,
+             "payload": ["type": "thread_settings_applied", "thread_settings": ["service_tier": "ultrafast"]]],
+            ["type": "event_msg", "timestamp": iso, "payload": ["type": "task_started", "turn_id": "ultra"]],
+            ["type": "turn_context", "payload": ["model": "gpt-6.3-astra", "turn_id": "ultra"]],
+            ["type": "event_msg", "timestamp": iso,
+             "payload": ["type": "token_count", "info": ["last_token_usage": ["input_tokens": 1_000, "output_tokens": 100]]]],
+        ], to: home.appending(path: ".codex/sessions/ultra.jsonl"))
+        let usage = await scan(LocalDailyUsageScanner(cacheDirectory: home.appending(path: "cache")), provider: "codex", home: home, now: now)
+        #expect(usage?.today?.tokens == 1_100)
+        #expect(usage?.today?.valueUSD == nil)
+    }
+
+    @Test(arguments: ["claude", "codex"])
+    func recordsLargerThan512KBStillCount(provider: String) async throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date()
+        let iso = ISO8601DateFormatter().string(from: now.addingTimeInterval(-60))
+        let padding = String(repeating: "x", count: 600 * 1024)
+        if provider == "claude" {
+            var row = claudeEntry(model: "claude-sonnet-4-5", input: 1_000, output: 100, now: now)
+            var message = row["message"] as! [String: Any]
+            message["content"] = [["type": "tool_use", "input": ["text": padding]]]
+            row["message"] = message
+            try writeLines([row], to: home.appending(path: ".claude/projects/sample/big.jsonl"))
+        } else {
+            try writeLines([
+                ["type": "session_meta", "payload": ["id": "big"]],
+                ["type": "turn_context", "payload": ["model": "gpt-6.3-astra"]],
+                ["type": "event_msg", "timestamp": iso,
+                 "payload": ["type": "token_count", "padding": padding,
+                             "info": ["last_token_usage": ["input_tokens": 1_000, "output_tokens": 100]]]],
+            ], to: home.appending(path: ".codex/sessions/big.jsonl"))
+        }
+        let usage = await scan(LocalDailyUsageScanner(cacheDirectory: home.appending(path: "cache")), provider: provider, home: home, now: now)
+        #expect(usage?.today?.tokens == 1_100)
+    }
+
     @Test(arguments: ["priority", "fast", "default"], [250_000, 300_000])
     func astraFastPricingIncludesLongContext(tier: String, input: Int) async throws {
         let home = try temporaryHome()

@@ -210,6 +210,7 @@ nonisolated enum GoogleDeveloperUsageFetcher {
     ) async throws -> SessionProbeResult {
         var emails: [String] = []
         var unapplied: String?
+        var hasApplied = false
         var signedIn = false
         for account in 0..<8 {
             try Task.checkCancellation()
@@ -255,17 +256,20 @@ nonisolated enum GoogleDeveloperUsageFetcher {
                 return .usage(usage)
             case .unapplied:
                 if unapplied == nil { unapplied = email }
+            case .appliedExpired:
+                hasApplied = true
             case .noCredit:
                 continue
             }
         }
-        if let unapplied { return .unapplied(unapplied) }
+        if let unapplied, !hasApplied { return .unapplied(unapplied) }
         return signedIn ? .signedInNoCredit : .denied
     }
 
     enum BatchParseResult: Equatable {
         case usage(ProviderUsage)
         case unapplied
+        case appliedExpired
         case noCredit
     }
 
@@ -304,46 +308,78 @@ nonisolated enum GoogleDeveloperUsageFetcher {
             throw GoogleDeveloperUsageError.parseFailed
         }
 
-        // 权益类型 19 对应 Google AI Pro / Ultra 的月度 Gen AI & Cloud Credit。
-        var matchedBenefit: [Any]?
+        // 权益类型 19 对应 Google AI Pro / Ultra 的月度 Gen AI & Cloud Credit，可能有多笔，需汇总。
+        var credits: [[Any]] = []
         for rawBenefit in benefits {
             guard let benefit = rawBenefit as? [Any] else { throw GoogleDeveloperUsageError.parseFailed }
             if let typeNum = benefit.first as? NSNumber,
                CFGetTypeID(typeNum) != CFBooleanGetTypeID(),
                typeNum.intValue == 19 {
-                matchedBenefit = benefit
-                break
+                credits.append(benefit)
             }
         }
-        guard let credit = matchedBenefit else { return .noCredit }
-        let rawOffer = credit.count > 9 ? credit[9] : nil
-        let offer: [Any]
-        if rawOffer == nil || rawOffer is NSNull {
-            offer = []
-        } else if let array = rawOffer as? [Any] {
-            offer = array
-        } else {
-            throw GoogleDeveloperUsageError.parseFailed
-        }
+        if credits.isEmpty { return .noCredit }
 
-        if offer.count <= 6 || offer[6] is NSNull {
-            return .unapplied
+        var currency: String?
+        var total = 0.0
+        var left = 0.0
+        var expiresAt: Date?
+        var grantedAt: Date?
+        var billingAccounts: [String] = []
+        var hasUnapplied = false
+        var hasApplied = false
+        for credit in credits {
+            let rawOffer = credit.count > 9 ? credit[9] : nil
+            let offer: [Any]
+            if rawOffer == nil || rawOffer is NSNull {
+                offer = []
+            } else if let array = rawOffer as? [Any] {
+                offer = array
+            } else {
+                throw GoogleDeveloperUsageError.parseFailed
+            }
+
+            if offer.count <= 6 || offer[6] is NSNull {
+                hasUnapplied = true
+                continue
+            }
+            guard let billing = offer[6] as? [Any] else { throw GoogleDeveloperUsageError.parseFailed }
+            // 剩余额缺失或为 null 表示还没领取，不能让整批解析失败。
+            if billing.count < 2 || billing[1] is NSNull {
+                hasUnapplied = true
+                continue
+            }
+            hasApplied = true
+            let expiry = offer.count > 1 ? parseUnixDate(offer[1]) : nil
+            if let expiry, expiry <= now { continue }
+            let granted = try parseMoney(billing[0])
+            let remaining = try parseMoney(billing[1])
+            guard granted.amount > 0, remaining.currency == granted.currency,
+                  currency == nil || currency == granted.currency else {
+                throw GoogleDeveloperUsageError.parseFailed
+            }
+            currency = granted.currency
+            total += granted.amount
+            let balance = max(0, remaining.amount)
+            left += balance
+            // 到期时间取还有余额的最早一笔。
+            if balance > 0, let expiry, expiresAt == nil || expiry < expiresAt! { expiresAt = expiry }
+            if offer.count > 16, let issued = parseUnixDate(offer[16]), grantedAt == nil || issued > grantedAt! {
+                grantedAt = issued
+            }
+            if billing.count > 2, let accountRef = billing[2] as? String {
+                let billingAccount = accountRef.replacingOccurrences(of: "^billingAccounts/", with: "", options: .regularExpression)
+                if !billingAccount.isEmpty, !billingAccounts.contains(billingAccount) { billingAccounts.append(billingAccount) }
+            }
         }
-        guard let billing = offer[6] as? [Any], billing.count >= 2 else {
-            throw GoogleDeveloperUsageError.parseFailed
+        guard let currency else {
+            // 已生效的都过期了：不能再说「未生效」。
+            if hasApplied { return .appliedExpired }
+            return hasUnapplied ? .unapplied : .noCredit
         }
-        let granted = try parseMoney(billing[0])
-        let remaining = try parseMoney(billing[1])
-        guard granted.amount > 0, remaining.currency == granted.currency else {
-            throw GoogleDeveloperUsageError.parseFailed
-        }
-        let currency = granted.currency
-        let left = max(0, remaining.amount)
-        let expiresAt = offer.count > 1 ? parseUnixDate(offer[1]) : nil
-        let grantedAt = offer.count > 16 ? parseUnixDate(offer[16]) : nil
 
         let leftText = formatCurrency(left, currency: currency)
-        let grantedText = formatCurrency(granted.amount, currency: currency)
+        let grantedText = formatCurrency(total, currency: currency)
         let amounts = AppLocalization.text(
             "剩余 \(leftText) / \(grantedText)",
             "\(leftText) of \(grantedText) left"
@@ -357,15 +393,12 @@ nonisolated enum GoogleDeveloperUsageFetcher {
         }
 
         var details: [UsageDetail] = []
-        if billing.count > 2, let accountRef = billing[2] as? String {
-            let billingAccount = accountRef.replacingOccurrences(of: "^billingAccounts/", with: "", options: .regularExpression)
-            if !billingAccount.isEmpty {
-                details.append(UsageDetail(
-                    id: "googledeveloper-billing-account",
-                    label: AppLocalization.text("结算账号", "Billing account"),
-                    value: billingAccount
-                ))
-            }
+        if !billingAccounts.isEmpty {
+            details.append(UsageDetail(
+                id: "googledeveloper-billing-account",
+                label: AppLocalization.text("结算账号", "Billing account"),
+                value: billingAccounts.joined(separator: ", ")
+            ))
         }
         if let grantedAt {
             details.append(UsageDetail(
@@ -380,7 +413,7 @@ nonisolated enum GoogleDeveloperUsageFetcher {
             value: email
         ))
 
-        let usedFraction = min(1, max(0, (granted.amount - left) / granted.amount))
+        let usedFraction = min(1, max(0, (total - left) / total))
         return .usage(ProviderUsage(
             id: ProviderID(rawValue: "googledeveloper"),
             state: .ready,
@@ -395,7 +428,7 @@ nonisolated enum GoogleDeveloperUsageFetcher {
             plan: AppLocalization.text("浏览器会话", "Browser session"),
             providerCost: ProviderCostSummary(
                 used: left,
-                limit: granted.amount,
+                limit: total,
                 currencyCode: currency,
                 period: AppLocalization.text("月度额度", "Monthly credits"),
                 balance: left

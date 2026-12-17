@@ -347,6 +347,53 @@ struct GroqUsageTests {
         #expect(recorder.requests[1].url?.path == "/platform/v1/organizations/org_direct/activity")
     }
 
+    @Test
+    func stytchSessionJWTComesFromSetCookieWhenBodyIsEmpty() async throws {
+        let jwt = Self.jwt(orgID: "org_cookie")
+        let recorder = GroqRequestRecorder()
+        GroqTestURLProtocol.responseHeaders = [
+            "Set-Cookie": "stytch_intermediate_session_token=; Path=/; Secure, "
+                + "stytch_session=opaque; Path=/; Secure, stytch_session_jwt=\(jwt); Path=/; Secure",
+        ]
+        GroqTestURLProtocol.handler = { request in
+            recorder.append(request)
+            if request.url?.host == "stytch.test" {
+                return (200, Data(#"{"data":{"session_jwt":""}}"#.utf8))
+            }
+            return (200, Data(#"{"data":[]}"#.utf8))
+        }
+        defer {
+            GroqTestURLProtocol.handler = nil
+            GroqTestURLProtocol.responseHeaders = nil
+        }
+        _ = try await GroqUsageFetcher.fetch(
+            configuredAPIKey: nil,
+            source: .cookie,
+            session: Self.session(),
+            allowBrowserImport: false,
+            environment: ["GROQ_SESSION_TOKEN": "opaque", "GROQ_STYTCH_URL": "https://stytch.test"]
+        )
+        #expect(recorder.requests.count == 2)
+        #expect(recorder.requests[1].url?.path == "/platform/v1/organizations/org_cookie/activity")
+    }
+
+    @Test
+    func stytchSessionJWTPrefersBodyAndRejectsWhenNeitherExists() throws {
+        let url = try #require(URL(string: "https://stytch.test/sdk/v1/b2b/sessions/authenticate"))
+        func make(body: String, cookie: String?) throws -> (Data, HTTPURLResponse) {
+            let headers = cookie.map { ["Set-Cookie": $0] }
+            let http = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers))
+            return (Data(body.utf8), http)
+        }
+        let cookie = "stytch_session=opaque; Path=/; Secure, stytch_session_jwt=cookie.jwt.value; Path=/; Secure"
+        var (data, http) = try make(body: #"{"data":{"session_jwt":"body.jwt.value"}}"#, cookie: cookie)
+        #expect(GroqUsageFetcher.sessionJWT(data: data, response: http, url: url) == "body.jwt.value")
+        (data, http) = try make(body: #"{"data":{"session_jwt":""}}"#, cookie: cookie)
+        #expect(GroqUsageFetcher.sessionJWT(data: data, response: http, url: url) == "cookie.jwt.value")
+        (data, http) = try make(body: #"{"data":{"session_jwt":""}}"#, cookie: nil)
+        #expect(GroqUsageFetcher.sessionJWT(data: data, response: http, url: url) == nil)
+    }
+
     @Test(arguments: [401, 500, 200])
     func stytchFailuresKeepExactCategories(status: Int) async {
         let body = status == 200 ? #"{"data":{}}"# : " stytch failed "
@@ -619,6 +666,7 @@ private nonisolated final class GroqIntBox: @unchecked Sendable {
 
 private nonisolated final class GroqTestURLProtocol: URLProtocol {
     nonisolated(unsafe) static var handler: (@Sendable (URLRequest) throws -> (Int, Data))?
+    nonisolated(unsafe) static var responseHeaders: [String: String]?
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -634,7 +682,7 @@ private nonisolated final class GroqTestURLProtocol: URLProtocol {
                 url: request.url!,
                 statusCode: status,
                 httpVersion: nil,
-                headerFields: nil
+                headerFields: Self.responseHeaders
             )!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)

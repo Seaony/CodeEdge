@@ -13,6 +13,28 @@ struct XAIUsageTests {
         #expect(try XAIUsageFetcher.parseBalance(Data(body.utf8)) == expected)
     }
 
+    // 余额 -4104 分即 $41.04；应付发票减去已被预付额度抵扣的部分。
+    @Test(arguments: [
+        ("0", "-7", 40.97),
+        ("0", "0", 41.04),
+        ("500", "1000", 46.04),
+        ("-1000", "0", 51.04),
+    ] as [(String, String, Double)])
+    func liveRemainingSubtractsPrepaidCreditsUsed(due: String, used: String, expected: Double) {
+        let body = #"{"coreInvoice":{"amountAfterVat":"\#(due)","prepaidCreditsUsed":{"val":"\#(used)"}}}"#
+        let live = XAIUsageFetcher.parseLiveRemaining(Data(body.utf8), balance: 41.04)
+        #expect(abs((live ?? .nan) - expected) < 0.0001)
+    }
+
+    @Test(arguments: [
+        #"{"coreInvoice":{"amountAfterVat":"0","prepaidCreditsUsed":{"val":"n/a"}}}"#,
+        #"{"coreInvoice":{"amountAfterVat":"0","prepaidCreditsUsed":{}}}"#,
+        #"{"coreInvoice":{"amountAfterVat":"0","prepaidCreditsUsed":{"val":"9007199254740993"}}}"#,
+    ])
+    func malformedPrepaidCreditsUsedOmitsOnlyTheEstimate(body: String) {
+        #expect(XAIUsageFetcher.parseLiveRemaining(Data(body.utf8), balance: 41.04) == nil)
+    }
+
     @Test
     func malformedBalanceFailsClosed() {
         #expect(throws: XAIUsageError.self) {

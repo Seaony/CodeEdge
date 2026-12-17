@@ -535,6 +535,127 @@ struct GrokUsageTests {
         #expect(usage.message == GrokUsageError.teamUsageUnsupported.errorDescription)
     }
 
+    // 个人账号：ACP 的 _x.ai/billing 返回 -32601，改用 `grok usage --json`。
+    private static func makeUsageFallbackCLI(usageLine: String) throws -> (root: URL, environment: [String: String]) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CodeEdge-Grok-usage-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let executable = root.appendingPathComponent("grok-fixture")
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "usage" ]; then
+            printf '%s\\n' '\(usageLine)'
+            exit 0
+        fi
+        IFS= read -r initialize
+        printf '%s\\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+        IFS= read -r billing
+        printf '%s\\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}'
+        """
+        try Data(script.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        // GROK_HOME 指向空目录，避免读到真实登录信息。
+        return (root, ["GROK_CLI_PATH": executable.path, "GROK_HOME": root.path, "PATH": "/usr/bin:/bin"])
+    }
+
+    @Test
+    func missingACPBillingRecoversWeeklyQuotaFromUsageCommand() async throws {
+        let line = #"{"status":"ok","plan":"Super","period":"weekly","usedPercent":68.31,"resetsAt":"2099-01-01T00:00:00Z","partialFailure":null}"#
+        let (root, environment) = try Self.makeUsageFallbackCLI(usageLine: line)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let usage = try await GrokUsageFetcher.fetch(
+            source: .account, credential: nil, cachedCookie: nil, allowBrowserImport: false,
+            session: Self.session(), environment: environment)
+        #expect(usage.windows.count == 1)
+        #expect(abs(usage.windows[0].usedFraction - 0.6831) < 0.0001)
+        #expect(usage.windows[0].label == AppLocalization.text("每周", "Weekly"))
+        #expect(usage.plan == "Super")
+    }
+
+    @Test
+    func automaticPrefersOAuthProxyOverUsageCommandRecovery() async throws {
+        let line = #"{"status":"ok","period":"weekly","usedPercent":90,"partialFailure":null}"#
+        let (root, base) = try Self.makeUsageFallbackCLI(usageLine: line)
+        defer { try? FileManager.default.removeItem(at: root) }
+        GrokTestURLProtocol.handler = { request in
+            if request.url?.path == "/v1/settings" { return (200, Data(#"{}"#.utf8), [:]) }
+            return (200, Data(#"{"config":{"creditUsagePercent":19}}"#.utf8), [:])
+        }
+        defer { GrokTestURLProtocol.handler = nil }
+        var environment = base
+        environment["GROK_OAUTH_TOKEN"] = "environment-token"
+        let usage = try await GrokUsageFetcher.fetch(
+            source: .automatic, credential: nil, cachedCookie: nil, allowBrowserImport: false,
+            session: Self.session(), environment: environment)
+        #expect(usage.windows[0].usedFraction == 0.19)
+    }
+
+    @Test
+    func automaticFallsBackToUsageCommandOnlyAfterOtherSourcesFail() async throws {
+        let line = #"{"status":"ok","period":"weekly","usedPercent":42,"partialFailure":null}"#
+        let (root, environment) = try Self.makeUsageFallbackCLI(usageLine: line)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let usage = try await GrokUsageFetcher.fetch(
+            source: .automatic, credential: nil, cachedCookie: nil, allowBrowserImport: false,
+            session: Self.session(), environment: environment)
+        #expect(abs(usage.windows[0].usedFraction - 0.42) < 0.0001)
+    }
+
+    @Test
+    func automaticCookieFailureStillReachesUsageCommandRecovery() async throws {
+        let line = #"{"status":"ok","period":"weekly","usedPercent":42,"partialFailure":null}"#
+        let (root, environment) = try Self.makeUsageFallbackCLI(usageLine: line)
+        defer { try? FileManager.default.removeItem(at: root) }
+        GrokTestURLProtocol.handler = { _ in (500, Data(), [:]) }
+        defer { GrokTestURLProtocol.handler = nil }
+        let usage = try await GrokUsageFetcher.fetch(
+            source: .automatic, credential: "Cookie: sso=session", cachedCookie: nil, allowBrowserImport: false,
+            session: Self.session(), environment: environment)
+        #expect(abs(usage.windows[0].usedFraction - 0.42) < 0.0001)
+    }
+
+    @Test
+    func invalidUsageCommandOutputKeepsTheMissingMethodError() async throws {
+        let line = #"{"status":"ok","period":"weekly","usedPercent":101,"partialFailure":null}"#
+        let (root, environment) = try Self.makeUsageFallbackCLI(usageLine: line)
+        defer { try? FileManager.default.removeItem(at: root) }
+        await #expect {
+            _ = try await GrokUsageFetcher.fetch(
+                source: .account, credential: nil, cachedCookie: nil, allowBrowserImport: false,
+                session: Self.session(), environment: environment)
+        } throws: { error in
+            guard case let GrokUsageError.cliFailure(_, code) = error else { return false }
+            return code == -32601
+        }
+    }
+
+    @Test(arguments: ["0", "1", "0.0", "1.0"])
+    func usageCommandAcceptsNumericZeroAndOne(literal: String) throws {
+        let json = #"{"status":"ok","period":"weekly","usedPercent":\#(literal),"partialFailure":null}"#
+        let snapshot = try #require(GrokUsageFetcher.parseUsageCommand(Data(json.utf8)))
+        #expect(snapshot.usedPercent == Double(literal))
+        #expect(snapshot.windowMinutes == 10080)
+    }
+
+    @Test(arguments: ["true", "false", "null", "-1", "101", "\"50\""])
+    func usageCommandRejectsInvalidPercent(literal: String) {
+        let json = #"{"status":"ok","period":"weekly","usedPercent":\#(literal),"partialFailure":null}"#
+        #expect(GrokUsageFetcher.parseUsageCommand(Data(json.utf8)) == nil)
+    }
+
+    @Test
+    func usageCommandRejectsPartialFailureAndNonOkStatus() {
+        #expect(GrokUsageFetcher.parseUsageCommand(Data(#"{"status":"ok","usedPercent":5,"partialFailure":{"x":1}}"#.utf8)) == nil)
+        #expect(GrokUsageFetcher.parseUsageCommand(Data(#"{"status":"error","usedPercent":5,"partialFailure":null}"#.utf8)) == nil)
+        #expect(GrokUsageFetcher.parseUsageCommand(Data(#"{"status":"ok","usedPercent":5}"#.utf8)) == nil)
+    }
+
+    @Test
+    func usageCommandUnknownPeriodHasNoWindowLength() throws {
+        let json = #"{"status":"ok","period":"monthly","usedPercent":5,"partialFailure":null}"#
+        #expect(try #require(GrokUsageFetcher.parseUsageCommand(Data(json.utf8))).windowMinutes == nil)
+    }
+
     @Test
     func localUsageFileCountsTurnsThatSignalsCompactedAway() throws {
         let (home, session) = try Self.makeGrokSession()

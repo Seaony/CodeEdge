@@ -274,6 +274,35 @@ nonisolated enum ClaudeCLIUsageFetcher {
         return known.first(where: fileManager.isExecutableFile)
     }
 
+    // 只读安装元数据取版本（原生 versions/<版本>、Homebrew Caskroom/claude-code/<版本>、官方 npm package.json），不启动进程。
+    static func installedVersion(binaryPath: String) -> String? {
+        let isVersion = { (value: String) in
+            value.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil
+        }
+        let binary = URL(fileURLWithPath: binaryPath).resolvingSymlinksInPath()
+        let parent = binary.deletingLastPathComponent()
+        let grandparent = parent.deletingLastPathComponent()
+        if parent.lastPathComponent == "versions", grandparent.lastPathComponent == "claude",
+           isVersion(binary.lastPathComponent) {
+            return binary.lastPathComponent
+        }
+        if grandparent.lastPathComponent == "claude-code", binary.lastPathComponent == "claude",
+           isVersion(parent.lastPathComponent) {
+            return parent.lastPathComponent
+        }
+        for root in [parent, grandparent] {
+            guard let data = try? Data(contentsOf: root.appendingPathComponent("package.json")),
+                  let package = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let name = package["name"] as? String,
+                  name == "@anthropic-ai/claude-code" || name.hasPrefix("@anthropic-ai/claude-code-"),
+                  let version = package["version"] as? String,
+                  isVersion(version)
+            else { continue }
+            return version
+        }
+        return nil
+    }
+
     static func scrubbedEnvironment(_ environment: [String: String]) -> [String: String] {
         var result = environment
         for key in result.keys where key.hasPrefix("ANTHROPIC_") {
@@ -890,6 +919,8 @@ nonisolated enum ClaudeCLIUsageFetcher {
     ) -> Date? {
         guard var raw = text?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         raw = raw.replacingOccurrences(of: #"(?i)^resets?:?\s*"#, with: "", options: .regularExpression)
+        // 新版 CLI 会在重置时间后追加窗口进度（"· day 1 of 7"、"· 31m of 5h"），解析前截掉。
+        if let separator = raw.range(of: "·") { raw = String(raw[..<separator.lowerBound]) }
         raw = raw.replacingOccurrences(of: " at ", with: " ", options: .caseInsensitive)
         var timezone = TimeZone.current
         if let range = raw.range(of: #"\(([^)]+)\)"#, options: .regularExpression) {

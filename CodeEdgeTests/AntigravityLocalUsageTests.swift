@@ -217,6 +217,40 @@ struct AntigravityLocalUsageTests {
         #expect(abs(cost - 0.63) < 0.000_001)
     }
 
+    @Test(arguments: [
+        ("claude-sonnet-5-5-medium", "claude-sonnet-5-5"),
+        ("claude-sonnet-5-5-high", "claude-sonnet-5-5"),
+        ("claude-opus-5-5-high", "claude-opus-5-5"),
+    ])
+    func claudeEffortVariantsFallBackToBasePrice(model: String, base: String) async throws {
+        let home = FileManager.default.temporaryDirectory
+            .appending(path: "codeedge-ag-effort-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let conversations = home.appending(path: ".gemini/antigravity/conversations", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: conversations, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date(timeIntervalSince1970: 1_795_320_000)
+        try createConversationDB(
+            at: conversations.appending(path: "session-effort.db"),
+            generations: [(idx: 0, blob: makeGenMetadataBlob(
+                model: model, label: nil, newInput: 100_000, cacheRead: 0, output: 10_000, reasoning: 0,
+                responseID: "resp-effort", botID: nil, stepUUID: "step-effort",
+                embeddedTimestampSec: UInt64(now.addingTimeInterval(-300).timeIntervalSince1970)
+            ))],
+            steps: []
+        )
+        let catalog = try JSONDecoder().decode(ModelPricingCatalog.self, from: Data("""
+        {"anthropic":{"models":{"\(base)":{"id":"\(base)","cost":{"input":2,"output":10}}}}}
+        """.utf8))
+        let summary = try #require(await LocalDailyUsageScanner().scan(
+            providerID: ProviderID(rawValue: "antigravity"),
+            currentWeekStart: now.addingTimeInterval(-3600), now: now,
+            homeDirectory: home, pricingCatalog: catalog
+        ))
+        // 0.1M * 2 + 0.01M * 10 = 0.3
+        #expect(abs(try #require(summary.today?.valueUSD) - 0.3) < 1e-9)
+        #expect(summary.todayByModel?.map(\.model) == [model])
+    }
+
     // MARK: - SQLite & Protobuf Fixtures
 
     private func createForeignDB(at url: URL) throws {

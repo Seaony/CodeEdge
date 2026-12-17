@@ -41,6 +41,9 @@ nonisolated enum AntigravityLocalUsageReader {
     private static let routingVariantSuffixes = ["-tiered", "-low", "-thinking"]
 
     private static let pricingModelAliases: [String: String] = [
+        "claude-sonnet-5-5-medium": "claude-sonnet-5-5",
+        "claude-sonnet-5-5-high": "claude-sonnet-5-5",
+        "claude-opus-5-5-high": "claude-opus-5-5",
         "gemini-pro-default": "gemini-3.1-pro-preview",
         "gemini-pro-agent": "gemini-3.1-pro-preview",
         "gemini-3.1-pro": "gemini-3.1-pro-preview",

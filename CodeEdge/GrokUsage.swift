@@ -255,7 +255,8 @@ nonisolated enum GrokUsageFetcher {
         case .account:
             do {
                 let billing = try await cliBilling(
-                    try await cliLoader(environment), credentials: credentials, session: session)
+                    try await loadCLI(cliLoader, environment: environment, credentials: credentials),
+                    credentials: credentials, session: session)
                 return usage(billing, credentials: credentials)
             } catch let error as GrokUsageError where isCLITeamUsageUnavailable(error, credentials: credentials) {
                 return await teamIdentityUsage(
@@ -284,19 +285,33 @@ nonisolated enum GrokUsageFetcher {
                     credentials: credentials!, local: local, now: now, session: session)
             }
         case .automatic:
+            var cliMethodMissing = false
+            func recoverViaUsageCommand() async throws -> ProviderUsage? {
+                guard cliMethodMissing, let recovered = await usageCommandSnapshot(environment: environment) else { return nil }
+                return usage(try await cliBilling(recovered, credentials: credentials, session: session), credentials: credentials)
+            }
             do {
                 let billing = try await cliBilling(
                     try await cliLoader(environment), credentials: credentials, session: session)
                 return usage(billing, credentials: credentials)
             } catch is CancellationError { throw CancellationError() }
-            catch {}
+            catch let GrokUsageError.cliFailure(_, code) where code == -32601 && credentials?.isTeam != true {
+                cliMethodMissing = true
+            } catch {}
             if case .cookie = route {
-                return usage(try await cookieBilling(
-                    manual: route.cookieValue,
-                    cached: cachedCookie,
-                    credentials: credentials,
-                    allowBrowserImport: allowBrowserImport,
-                    session: session, cacheUpdate: cacheUpdate), credentials: nil)
+                do {
+                    return usage(try await cookieBilling(
+                        manual: route.cookieValue,
+                        cached: cachedCookie,
+                        credentials: credentials,
+                        allowBrowserImport: allowBrowserImport,
+                        session: session, cacheUpdate: cacheUpdate), credentials: nil)
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    // 手动 Cookie 失败后仍要走最后的 `grok usage` 恢复。
+                    if let recovered = try await recoverViaUsageCommand() { return recovered }
+                    throw error
+                }
             }
             if let credentials, !credentials.isExpired {
                 do { return usage(try await oauthBilling(credentials: credentials, session: session), credentials: credentials) }
@@ -316,10 +331,16 @@ nonisolated enum GrokUsageFetcher {
                     session: session, cacheUpdate: cacheUpdate), credentials: nil)
             } catch is CancellationError { throw CancellationError() }
             catch {}
+            var lastError: Error = GrokUsageError.missingCredentials
             if let credentials, !credentials.isExpired {
-                return usage(try await fetchGRPC(bearer: credentials.accessToken, cookie: nil, session: session), credentials: credentials)
+                do {
+                    return usage(try await fetchGRPC(bearer: credentials.accessToken, cookie: nil, session: session), credentials: credentials)
+                } catch is CancellationError { throw CancellationError() }
+                catch { lastError = error }
             }
-            throw GrokUsageError.missingCredentials
+            // CLI 没有账单方法（-32601）时，其余来源都失败后才读 `grok usage --json`，和上游顺序一致。
+            if let recovered = try await recoverViaUsageCommand() { return recovered }
+            throw lastError
         default:
             throw GrokUsageError.missingCredentials
         }
@@ -632,6 +653,54 @@ nonisolated enum GrokUsageFetcher {
             now: now)
         result.message = GrokUsageError.teamUsageUnsupported.errorDescription
         return result
+    }
+
+    // 新版 CLI 去掉了 _x.ai/billing（-32601）：个人账号改读 `grok usage --json`，团队账号保持原有处理。
+    private static func loadCLI(
+        _ loader: CLILoader, environment: [String: String], credentials: GrokCredentials?
+    ) async throws -> GrokBillingSnapshot {
+        do { return try await loader(environment) }
+        catch let GrokUsageError.cliFailure(message, code) where code == -32601 && credentials?.isTeam != true {
+            if let recovered = await usageCommandSnapshot(environment: environment) { return recovered }
+            throw GrokUsageError.cliFailure(message, code: code)
+        }
+    }
+
+    private static func usageCommandSnapshot(environment: [String: String]) async -> GrokBillingSnapshot? {
+        guard let executable = cliExecutable(environment: environment) else { return nil }
+        let process = Process(); let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = [executable, "usage", "--json"]
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(15))
+            if process.isRunning { process.terminate() }
+        }
+        defer { timeout.cancel() }
+        let data = await Task.detached { output.fileHandleForReading.readDataToEndOfFile() }.value
+        guard !Task.isCancelled, data.count <= 128 * 1024 else { return nil }
+        return parseUsageCommand(data)
+    }
+
+    /// 只接受 status 为 ok、partialFailure 为 null、usedPercent 在 0...100 的结果；
+    /// weekly 明确是 10080 分钟，其他周期不猜窗口长度。
+    static func parseUsageCommand(_ data: Data) -> GrokBillingSnapshot? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["status"] as? String == "ok",
+              json["partialFailure"] is NSNull,
+              let number = json["usedPercent"] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite,
+              (0...100).contains(number.doubleValue) else { return nil }
+        return GrokBillingSnapshot(
+            usedPercent: number.doubleValue,
+            resetsAt: isoDate(json["resetsAt"] as? String),
+            plan: GrokPlan.display(json["plan"] as? String),
+            windowMinutes: (json["period"] as? String)?.lowercased() == "weekly" ? 7 * 24 * 60 : nil)
     }
 
     private static func isCLITeamUsageUnavailable(

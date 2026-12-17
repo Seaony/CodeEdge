@@ -177,9 +177,8 @@ nonisolated enum DoubaoUsageFetcher {
     private static let agentPlanURL = URL(
         string: "https://open.volcengineapi.com/?Action=GetAFPUsage&Version=2024-01-01"
     )!
-    private static let probeModels = [
-        "doubao-seed-2.0-code", "doubao-1.5-pro-32k", "doubao-lite-32k",
-    ]
+    // Coding Plan 别名会跟随账号配置的模型，具体模型下线时不受影响
+    private static let probeModel = "ark-code-latest"
 
     static func fetch(
         credential: String,
@@ -546,37 +545,28 @@ nonisolated enum DoubaoUsageFetcher {
     }
 
     private static func fetchArk(apiKey: String, session: URLSession, now: Date) async throws -> ProviderUsage {
-        var lastError: Error?
-        for model in probeModels {
-            do {
-                let initial = try await probe(apiKey: apiKey, model: model, session: session, now: now)
-                guard initial.ambiguousZero else { return initial.providerUsage(now: now) }
-                do {
-                    let confirmation = try await probe(apiKey: apiKey, model: model, session: session, now: now)
-                    if confirmation.status == 429 {
-                        return (confirmation.reliable ? confirmation : initial).providerUsage(now: now)
-                    }
-                    if confirmation.ambiguousZero {
-                        return ArkProbe(
-                            remaining: confirmation.remaining,
-                            limit: confirmation.limit,
-                            resetsAt: confirmation.resetsAt,
-                            status: confirmation.status,
-                            reliable: false
-                        ).providerUsage(now: now)
-                    }
-                    return confirmation.providerUsage(now: now)
-                } catch {
-                    if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
-                    return initial.providerUsage(now: now)
-                }
-            } catch let DoubaoUsageError.requestFailed(status, _) where status == 403 || status == 404 {
-                lastError = DoubaoUsageError.requestFailed(status, "Probe model is unavailable")
-            } catch {
-                throw error
+        let model = probeModel
+        let initial = try await probe(apiKey: apiKey, model: model, session: session, now: now)
+        guard initial.ambiguousZero else { return initial.providerUsage(now: now) }
+        do {
+            let confirmation = try await probe(apiKey: apiKey, model: model, session: session, now: now)
+            if confirmation.status == 429 {
+                return (confirmation.reliable ? confirmation : initial).providerUsage(now: now)
             }
+            if confirmation.ambiguousZero {
+                return ArkProbe(
+                    remaining: confirmation.remaining,
+                    limit: confirmation.limit,
+                    resetsAt: confirmation.resetsAt,
+                    status: confirmation.status,
+                    reliable: false
+                ).providerUsage(now: now)
+            }
+            return confirmation.providerUsage(now: now)
+        } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+            return initial.providerUsage(now: now)
         }
-        throw lastError ?? DoubaoUsageError.requestFailed(0, "All probe models failed")
     }
 
     private static func probe(
@@ -603,7 +593,7 @@ nonisolated enum DoubaoUsageFetcher {
         )
     }
 
-    static func arkRequest(apiKey: String, model: String = "doubao-seed-2.0-code") throws -> URLRequest {
+    static func arkRequest(apiKey: String, model: String = "ark-code-latest") throws -> URLRequest {
         var request = URLRequest(url: arkURL)
         request.httpMethod = "POST"
         request.timeoutInterval = 15

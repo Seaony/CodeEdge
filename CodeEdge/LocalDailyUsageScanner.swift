@@ -564,7 +564,7 @@ actor LocalDailyUsageScanner {
     }
 
     private struct CodexFileState: Codable {
-        static let currentParserVersion = 4
+        static let currentParserVersion = 5
 
         var parserVersion = currentParserVersion
         var size: UInt64 = 0
@@ -732,7 +732,7 @@ actor LocalDailyUsageScanner {
     }
 
     private struct ClaudeFileState: Codable {
-        static let currentParserVersion = 3
+        static let currentParserVersion = 4
 
         var parserVersion = currentParserVersion
         var size: UInt64 = 0
@@ -1668,7 +1668,8 @@ actor LocalDailyUsageScanner {
         var state = initialState
         var observedFileSize = initialState.offset
         var pending = Data()
-        let maximumLineBytes = 512 * 1024
+        // 大 tool 输入和 usage 在同一行，上限过小会整行丢弃而漏算 token
+        let maximumLineBytes = 16 * 1024 * 1024
         while autoreleasepool(invoking: { () -> Bool in
             guard var chunk = try? file.read(upToCount: 64 * 1024), !chunk.isEmpty else {
                 return false
@@ -2059,7 +2060,8 @@ actor LocalDailyUsageScanner {
             return nil
         }
         return switch model {
-        case "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol": 2
+        case "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol",
+             "gpt-6.3-astra": 2
         case "gpt-5.4", "gpt-5.4-mini", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna": 2
         case "gpt-5.5": 2.5
         default: nil
@@ -2068,7 +2070,8 @@ actor LocalDailyUsageScanner {
 
     private static func codexFastAllowsLongContext(model: String) -> Bool {
         switch model {
-        case "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol": true
+        case "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol",
+             "gpt-6.3-astra": true
         default: false
         }
     }
@@ -2177,7 +2180,7 @@ actor LocalDailyUsageScanner {
 
     private static func codexBundledRates(for model: String) -> ModelTokenRates? {
         return switch model {
-        case "gpt-6.2-astra":
+        case "gpt-6.2-astra", "gpt-6.3-astra":
             ModelTokenRates(
                 input: 8e-6, cacheRead: 4e-7, cacheWrite: 1e-5, output: 4e-5,
                 threshold: 272_000, inputAboveThreshold: 1.6e-5,

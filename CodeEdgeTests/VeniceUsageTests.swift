@@ -108,6 +108,76 @@ struct VeniceUsageTests {
         #expect(usage.windows[0].detail == "$1.00 USD remaining")
     }
 
+    private static func fetchWithKeyFallback(_ rateLimits: String) async throws -> ProviderUsage {
+        VeniceTestURLProtocol.handler = { request in
+            if request.url == VeniceUsageFetcher.endpoint { return (401, Data("{}".utf8)) }
+            #expect(request.url == VeniceUsageFetcher.keyBalanceEndpoint)
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer venice-test")
+            return (200, Data(rateLimits.utf8))
+        }
+        defer { VeniceTestURLProtocol.handler = nil }
+        return try await VeniceUsageFetcher.fetch(apiKey: "venice-test", session: session(), environment: [:])
+    }
+
+    @Test(arguments: [401, 403])
+    func inferenceKeyFallsBackToKeyBalance(billingStatus: Int) async throws {
+        VeniceTestURLProtocol.handler = { request in
+            if request.url == VeniceUsageFetcher.endpoint { return (billingStatus, Data("{}".utf8)) }
+            return (200, Data(#"""
+            {"data":{"accessPermitted":true,"apiTier":{"id":"paid","isCharged":true},
+            "balances":{"USD":12.5,"DIEM":0,"BUNDLED_CREDITS":0},"keyExpiration":null,"rateLimits":[]}}
+            """#.utf8))
+        }
+        defer { VeniceTestURLProtocol.handler = nil }
+        let usage = try await VeniceUsageFetcher.fetch(apiKey: "venice-test", session: Self.session(), environment: [:])
+        #expect(usage.windows[0].usedFraction == 0)
+        #expect(usage.windows[0].detail == "$12.50 USD remaining")
+    }
+
+    @Test
+    func keyBalanceFallbackPrefersDiemAndKeepsBlockedAndNegativeBalances() async throws {
+        let diem = try await Self.fetchWithKeyFallback(
+            #"{"data":{"accessPermitted":true,"balances":{"USD":5,"DIEM":3.5}}}"#
+        )
+        #expect(diem.windows[0].detail == "DIEM 3.50 remaining")
+        let blocked = try await Self.fetchWithKeyFallback(
+            #"{"data":{"accessPermitted":false,"balances":{"USD":0,"DIEM":3.5}}}"#
+        )
+        #expect(blocked.windows[0].usedFraction == 1)
+        #expect(blocked.balance == "DIEM 3.50")
+        let blockedUSD = try await Self.fetchWithKeyFallback(
+            #"{"data":{"accessPermitted":false,"balances":{"USD":12.5,"DIEM":0}}}"#
+        )
+        #expect(blockedUSD.balance == "$12.50")
+        let negative = try await Self.fetchWithKeyFallback(
+            #"{"data":{"accessPermitted":false,"balances":{"USD":-0.25,"DIEM":0}}}"#
+        )
+        #expect(negative.balance == "-$0.25")
+    }
+
+    @Test
+    func keyBalanceFallbackErrorsStayExact() async {
+        VeniceTestURLProtocol.handler = { request in
+            request.url == VeniceUsageFetcher.endpoint ? (401, Data("{}".utf8)) : (503, Data("{}".utf8))
+        }
+        defer { VeniceTestURLProtocol.handler = nil }
+        await #expect(throws: VeniceUsageError.apiError(503)) {
+            _ = try await VeniceUsageFetcher.fetch(apiKey: "k", session: Self.session(), environment: [:])
+        }
+        VeniceTestURLProtocol.handler = { _ in (403, Data("{}".utf8)) }
+        await #expect(throws: VeniceUsageError.unauthorized) {
+            _ = try await VeniceUsageFetcher.fetch(apiKey: "k", session: Self.session(), environment: [:])
+        }
+        // 服务端错误不走回退
+        VeniceTestURLProtocol.handler = { request in
+            #expect(request.url == VeniceUsageFetcher.endpoint)
+            return (500, Data("{}".utf8))
+        }
+        await #expect(throws: VeniceUsageError.apiError(500)) {
+            _ = try await VeniceUsageFetcher.fetch(apiKey: "k", session: Self.session(), environment: [:])
+        }
+    }
+
     private static func parse(_ json: String) throws -> ProviderUsage {
         try VeniceUsageFetcher.parse(Data(json.utf8)).toProviderUsage()
     }

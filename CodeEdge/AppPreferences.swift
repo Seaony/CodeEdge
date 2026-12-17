@@ -202,6 +202,7 @@ nonisolated struct AppCopy {
         "Savings": "节省",
         "Rolling": "滚动周期",
         "Monthly": "每月",
+        "Large models (monthly)": "大模型（每月）",
         "Monthly Bobcoins": "每月 Bobcoins",
         "Gemini Models": "Gemini 模型",
         "Total usage": "总用量",

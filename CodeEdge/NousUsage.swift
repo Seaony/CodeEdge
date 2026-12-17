@@ -79,7 +79,8 @@ nonisolated enum NousUsageFetcher {
         let purchased = try number(root["purchased_credits_remaining"], field: "purchased_credits_remaining")
             ?? number(access["purchased_credits_remaining"], field: "paid_service_access.purchased_credits_remaining")
         let total = try number(access["total_usable_credits"], field: "total_usable_credits")
-        guard [monthly, remaining, rollover, purchased, total].contains(where: { $0 != nil }) else {
+        let gaugeWindows = usageWindows(root["usage_window"], now: now)
+        guard !gaugeWindows.isEmpty || [monthly, remaining, rollover, purchased, total].contains(where: { $0 != nil }) else {
             throw NousUsageError.invalidResponse("credits")
         }
         var renewal: Date?
@@ -89,8 +90,10 @@ nonisolated enum NousUsageFetcher {
             }
             renewal = date
         }
-        var windows: [UsageWindow] = []
-        if let monthly, monthly > 0, let remaining {
+        // 按用量窗口计费的套餐，旧 credits 授予额是 0，显示成“剩余 $0.00”会被误读为耗尽
+        let showsLegacyCredits = gaugeWindows.isEmpty || (monthly ?? 0) > 0
+        var windows = gaugeWindows
+        if windows.isEmpty, let monthly, monthly > 0, let remaining {
             windows = [UsageWindow(
                 id: "nous-monthly-credits",
                 label: AppLocalization.text("每月 Credits", "Monthly credits"),
@@ -103,14 +106,14 @@ nonisolated enum NousUsageFetcher {
             )]
         }
         var details: [UsageDetail] = []
-        if let remaining {
+        if showsLegacyCredits, let remaining {
             let grant = monthly.flatMap { $0 > 0 ? " / \(usd($0))" : nil } ?? ""
             details.append(UsageDetail(
                 id: "nous-subscription-credits",
                 label: AppLocalization.text("订阅剩余 Credits", "Subscription credits"),
                 value: "\(usd(max(0, remaining)))\(grant)"
             ))
-        } else if let monthly {
+        } else if showsLegacyCredits, let monthly {
             details.append(UsageDetail(
                 id: "nous-monthly-grant",
                 label: AppLocalization.text("每月额度", "Monthly grant"),
@@ -156,6 +159,44 @@ nonisolated enum NousUsageFetcher {
             details: details,
             updatedAt: now
         )
+    }
+
+    /// 解析 usage_window.gauges：used_bp 是 0...10000 的整数（万分比）；未知 scope、重复 id、非法百分比的条目直接丢弃。
+    private static func usageWindows(_ raw: Any?, now: Date) -> [UsageWindow] {
+        guard let gauges = (raw as? [String: Any])?["gauges"] as? [Any] else { return [] }
+        let minutes = ["day": 1440, "week": 10_080, "month": 43_200]
+        let titles = ["day": "Daily", "week": "Weekly", "month": "Monthly"]
+        var seen = Set<String>()
+        var standard: [String: UsageWindow] = [:]
+        var extra: [UsageWindow] = []
+        for item in gauges {
+            guard let gauge = item as? [String: Any],
+                  let id = cleaned(gauge["id"] as? String), !seen.contains(id),
+                  let scope = gauge["scope"] as? String, scope == "all" || scope == "top_tier",
+                  let usedBP = integer(gauge["used_bp"]), (0...10_000).contains(usedBP) else { continue }
+            seen.insert(id)
+            var resetsAt: Date?
+            if let ms = integer(gauge["resets_at_ms"]), ms > 0,
+               Double(ms) <= (now.timeIntervalSince1970 + 366 * 86_400) * 1000 {
+                resetsAt = Date(timeIntervalSince1970: Double(ms) / 1000)
+            }
+            let window = UsageWindow(
+                id: "nous-\(id)",
+                label: scope == "all" ? titles[id] ?? id : id == "top_tier" ? "Large models (monthly)" : cleaned(gauge["label"] as? String) ?? id,
+                usedFraction: Double(usedBP) / 10_000,
+                resetsAt: resetsAt,
+                detail: nil,
+                windowMinutes: minutes[id]
+            )
+            if scope == "all", titles[id] != nil { standard[id] = window } else { extra.append(window) }
+        }
+        return ["day", "week", "month"].compactMap { standard[$0] } + extra
+    }
+
+    private static func integer(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue == number.doubleValue.rounded(), abs(number.doubleValue) < 1e15 else { return nil }
+        return number.intValue
     }
 
     private static func resolveCredential(

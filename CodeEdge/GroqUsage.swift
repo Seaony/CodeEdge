@@ -497,22 +497,35 @@ nonisolated enum GroqUsageFetcher {
             "session_duration_minutes": 30,
         ])
 
-        let (data, status) = try await response(
-            for: request,
-            session: session,
-            nonHTTPError: .consoleAPIError("Non-HTTP response")
-        )
+        let (data, urlResponse) = try await session.data(for: request)
+        guard let http = urlResponse as? HTTPURLResponse else {
+            throw GroqUsageError.consoleAPIError("Non-HTTP response")
+        }
+        let status = http.statusCode
         guard (200..<300).contains(status) else {
             let summary = String(bytes: data.prefix(300), encoding: .utf8) ?? ""
             if status == 401 || status == 403 { throw GroqUsageError.consoleAccessDenied(summary) }
             throw GroqUsageError.consoleAPIError("Stytch HTTP \(status): \(summary)")
         }
-        guard let jwt = (try? JSONDecoder().decode(StytchResponse.self, from: data))?
-            .data?.sessionJWT?.trimmingCharacters(in: .whitespacesAndNewlines),
-            !jwt.isEmpty else {
+        guard let jwt = sessionJWT(data: data, response: http, url: url) else {
             throw GroqUsageError.consoleParseFailed("Stytch response missing session_jwt")
         }
         return jwt
+    }
+
+    /// Stytch 可能让响应体里的 session_jwt 为空，只通过 Set-Cookie 下发 stytch_session_jwt；优先用响应体。
+    static func sessionJWT(data: Data, response: HTTPURLResponse, url: URL) -> String? {
+        let bodyJWT = (try? JSONDecoder().decode(StytchResponse.self, from: data))?
+            .data?.sessionJWT?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let bodyJWT, !bodyJWT.isEmpty { return bodyJWT }
+        let headers = response.allHeaderFields.reduce(into: [String: String]()) { result, field in
+            if let key = field.key as? String, let value = field.value as? String { result[key] = value }
+        }
+        let cookieJWT = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
+            .first { $0.name == "stytch_session_jwt" }?.value
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let cookieJWT, !cookieJWT.isEmpty else { return nil }
+        return cookieJWT
     }
 
     private static func fetchActivity(

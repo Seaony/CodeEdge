@@ -133,6 +133,35 @@ struct WindsurfUsageTests {
     }
 
     @Test
+    func exhaustedQuotaKeepsResetWhenProtobufOmitsZeroPercent() throws {
+        let weeklyReset: UInt64 = 1_800_000_000
+        let plan = Self.message([Self.varintField(14, 72), Self.varintField(18, weeklyReset)])
+        let response = try WindsurfPlanStatusProtoCodec.decodeResponse(
+            Self.message([Self.messageField(1, plan)])
+        )
+        let usage = response.toProviderUsage(now: Self.now)
+        #expect(usage.windows.map(\.id) == ["windsurf-daily", "windsurf-weekly"])
+        #expect(usage.windows[1].usedFraction == 1)
+        #expect(usage.windows[1].resetsAt == Date(timeIntervalSince1970: TimeInterval(weeklyReset)))
+    }
+
+    @Test
+    func exhaustedDailyQuotaDoesNotImplyWeeklyAndZeroResetIsIgnored() throws {
+        let daily = Self.message([Self.varintField(17, 1_799_500_000)])
+        let usage = try WindsurfPlanStatusProtoCodec.decodeResponse(
+            Self.message([Self.messageField(1, daily)])
+        ).toProviderUsage(now: Self.now)
+        #expect(usage.windows.map(\.id) == ["windsurf-daily"])
+        #expect(usage.windows[0].usedFraction == 1)
+
+        let zero = Self.message([Self.varintField(17, 0), Self.varintField(18, 0)])
+        let empty = try WindsurfPlanStatusProtoCodec.decodeResponse(
+            Self.message([Self.messageField(1, zero)])
+        ).toProviderUsage(now: Self.now)
+        #expect(empty.windows.isEmpty)
+    }
+
+    @Test
     func cachedCountersSupplyMissingQuotaWindowsAndInferUsedFromRemaining() throws {
         let info = try Self.decodeCached("""
         {

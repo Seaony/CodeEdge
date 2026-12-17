@@ -118,6 +118,7 @@ nonisolated struct VeniceUsageSnapshot: Sendable, Equatable {
 
 nonisolated enum VeniceUsageFetcher {
     static let endpoint = URL(string: "https://api.venice.ai/api/v1/billing/balance")!
+    static let keyBalanceEndpoint = URL(string: "https://api.venice.ai/api/v1/api_keys/rate_limits")!
     static let webEndpoint = URL(string: "https://outerface.venice.ai/api/user/session")!
     static let environmentKeys = ["VENICE_API_KEY", "VENICE_KEY"]
 
@@ -147,18 +148,55 @@ nonisolated enum VeniceUsageFetcher {
         guard let apiKey = resolvedAPIKey(configured: configured, environment: environment) else {
             throw VeniceUsageError.missingCredentials
         }
-        var request = URLRequest(url: endpoint)
+        let (data, status) = try await get(endpoint, apiKey: apiKey, session: session)
+        switch status {
+        case 200: return try parse(data, now: now).toProviderUsage()
+        case 401, 403:
+            // billing/balance 需要 Admin Key；推理 Key 改读自己的限额接口
+            let (fallback, fallbackStatus) = try await get(keyBalanceEndpoint, apiKey: apiKey, session: session)
+            switch fallbackStatus {
+            case 200: return try parseKeyBalance(fallback, now: now).toProviderUsage()
+            case 401, 403: throw VeniceUsageError.unauthorized
+            default: throw VeniceUsageError.apiError(fallbackStatus)
+            }
+        default: throw VeniceUsageError.apiError(status)
+        }
+    }
+
+    private static func get(_ url: URL, apiKey: String, session: URLSession) async throws -> (Data, Int) {
+        var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 18
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw VeniceUsageError.invalidResponse }
-        switch http.statusCode {
-        case 200: return try parse(data, now: now).toProviderUsage()
-        case 401, 403: throw VeniceUsageError.unauthorized
-        default: throw VeniceUsageError.apiError(http.statusCode)
+        return (data, http.statusCode)
+    }
+
+    /// rate_limits 不返回消费币种：Venice 先花 DIEM，所以 DIEM 大于 0 记 DIEM，否则记 USD（含 0 和负值）。
+    static func parseKeyBalance(_ data: Data, now: Date = Date()) throws -> VeniceUsageSnapshot {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let payload = root["data"] as? [String: Any] else {
+            throw VeniceUsageError.invalidResponse
         }
+        guard let access = payload["accessPermitted"] as? NSNumber,
+              CFGetTypeID(access) == CFBooleanGetTypeID() else {
+            throw VeniceUsageError.invalidField("accessPermitted")
+        }
+        guard let balances = payload["balances"] as? [String: Any] else {
+            throw VeniceUsageError.invalidField("balances")
+        }
+        let diem = try optionalNumber(balances["DIEM"], field: "balances.DIEM")
+        let usd = try optionalNumber(balances["USD"], field: "balances.USD")
+        return VeniceUsageSnapshot(
+            canConsume: access.boolValue,
+            consumptionCurrency: (diem ?? 0) > 0 ? "DIEM" : usd != nil ? "USD" : nil,
+            diem: diem,
+            usd: usd,
+            diemEpochAllocation: nil,
+            updatedAt: now
+        )
     }
 
     static func parse(_ data: Data, now: Date = Date()) throws -> VeniceUsageSnapshot {

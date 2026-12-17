@@ -73,23 +73,21 @@ nonisolated struct WindsurfPlanStatusResponse: Sendable, Equatable {
 
     func toProviderUsage(now: Date = Date()) -> ProviderUsage {
         var windows: [UsageWindow] = []
-        if let remaining = planStatus?.dailyQuotaRemainingPercent {
-            windows.append(UsageWindow(
-                id: "windsurf-daily",
-                label: "Daily",
-                usedFraction: WindsurfUsageFetcher.clampedUsedPercent(fromRemaining: Double(remaining)) / 100,
-                resetsAt: planStatus?.dailyQuotaResetAtUnix.map { Date(timeIntervalSince1970: TimeInterval($0)) },
-                detail: nil
-            ))
+        if let window = WindsurfUsageFetcher.quotaWindow(
+            id: "windsurf-daily",
+            label: "Daily",
+            remaining: planStatus?.dailyQuotaRemainingPercent.map(Double.init),
+            resetAtUnix: planStatus?.dailyQuotaResetAtUnix
+        ) {
+            windows.append(window)
         }
-        if let remaining = planStatus?.weeklyQuotaRemainingPercent {
-            windows.append(UsageWindow(
-                id: "windsurf-weekly",
-                label: "Weekly",
-                usedFraction: WindsurfUsageFetcher.clampedUsedPercent(fromRemaining: Double(remaining)) / 100,
-                resetsAt: planStatus?.weeklyQuotaResetAtUnix.map { Date(timeIntervalSince1970: TimeInterval($0)) },
-                detail: nil
-            ))
+        if let window = WindsurfUsageFetcher.quotaWindow(
+            id: "windsurf-weekly",
+            label: "Weekly",
+            remaining: planStatus?.weeklyQuotaRemainingPercent.map(Double.init),
+            resetAtUnix: planStatus?.weeklyQuotaResetAtUnix
+        ) {
+            windows.append(window)
         }
         return ProviderUsage(
             id: ProviderID(rawValue: "windsurf"),
@@ -409,6 +407,19 @@ nonisolated enum WindsurfUsageFetcher {
 
     static func clampedUsedPercent(fromRemaining remaining: Double) -> Double {
         min(100, max(0, 100 - remaining))
+    }
+
+    /// protobuf 会省略值为 0 的百分比；只要该窗口有重置时间，就按剩余 0% 保留。
+    static func quotaWindow(id: String, label: String, remaining: Double?, resetAtUnix: Int64?) -> UsageWindow? {
+        let reset = resetAtUnix.flatMap { $0 > 0 ? Date(timeIntervalSince1970: TimeInterval($0)) : nil }
+        guard remaining != nil || reset != nil else { return nil }
+        return UsageWindow(
+            id: id,
+            label: label,
+            usedFraction: clampedUsedPercent(fromRemaining: remaining ?? 0) / 100,
+            resetsAt: reset,
+            detail: nil
+        )
     }
 
     private static func sessionAuth(from values: [String: Any]) -> WindsurfSessionAuth? {

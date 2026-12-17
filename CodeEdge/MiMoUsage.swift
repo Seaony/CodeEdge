@@ -16,13 +16,13 @@ nonisolated enum MiMoUsageError: LocalizedError, Equatable {
         switch self {
         case .missingCookie:
             AppLocalization.text(
-                "未找到 Xiaomi MiMo 浏览器会话，请先登录 platform.xiaomimimo.com",
-                "No Xiaomi MiMo browser session was found. Sign in to platform.xiaomimimo.com first."
+                "未找到 Xiaomi MiMo 浏览器会话，请先登录 mimo.mi.com",
+                "No Xiaomi MiMo browser session was found. Sign in to mimo.mi.com first."
             )
         case .invalidCookie:
             AppLocalization.text(
-                "Xiaomi MiMo 需要 api-platform_serviceToken 和 userId Cookie",
-                "Xiaomi MiMo requires the api-platform_serviceToken and userId cookies."
+                "Xiaomi MiMo 需要 mimo-mi-st_serviceToken 和 userId Cookie",
+                "Xiaomi MiMo requires the mimo-mi-st_serviceToken and userId cookies."
             )
         case .invalidEndpointOverride:
             AppLocalization.text(
@@ -145,8 +145,8 @@ nonisolated struct MiMoUsageSnapshot: Equatable, Sendable {
 }
 
 nonisolated enum MiMoCookieHeader {
-    static let requiredCookieNames: Set<String> = ["api-platform_serviceToken", "userId"]
-    static let knownCookieNames = requiredCookieNames.union(["api-platform_ph", "api-platform_slh"])
+    static let requiredCookieNames: Set<String> = ["mimo-mi-st_serviceToken", "userId"]
+    static let knownCookieNames = requiredCookieNames.union(["mimo-mi-st_ph", "mimo-mi-st_slh"])
 
     static func normalized(from raw: String?) -> String? {
         guard let value = normalizeInput(raw) else { return nil }
@@ -158,31 +158,44 @@ nonisolated enum MiMoCookieHeader {
             let cookieValue = String(pair[pair.index(after: separator)...])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard knownCookieNames.contains(name), !cookieValue.isEmpty else { continue }
+            // 同名 Cookie 值冲突说明混了多个会话，直接拒绝
+            if let existing = cookies[name], existing != cookieValue { return nil }
             cookies[name] = cookieValue
         }
-        guard requiredCookieNames.isSubset(of: Set(cookies.keys)) else { return nil }
-        return cookies.keys.sorted().compactMap { name in
-            cookies[name].map { "\(name)=\($0)" }
-        }.joined(separator: "; ")
+        return joined(cookies)
+    }
+
+    /// 精确域匹配：userId 只认 mi.com，其余只认 mimo.mi.com，长得像的域一律忽略。
+    static func matches(name: String, domain: String) -> Bool {
+        guard knownCookieNames.contains(name) else { return false }
+        let host = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return host == (name == "userId" ? "mi.com" : "mimo.mi.com")
     }
 
     static func header(from cookies: [HTTPCookie], now: Date = Date()) -> String? {
-        let requestURL = URL(string: "https://platform.xiaomimimo.com/api/v1/balance")!
+        let path = "/api/v1/balance"
         var selected: [String: HTTPCookie] = [:]
         for cookie in cookies {
-            guard knownCookieNames.contains(cookie.name), !cookie.value.isEmpty else { continue }
-            if let expires = cookie.expiresDate, expires < now { continue }
-            guard matches(cookie, requestURL) else { continue }
-            if let current = selected[cookie.name] {
-                if sortKey(cookie) >= sortKey(current) { selected[cookie.name] = cookie }
-            } else {
-                selected[cookie.name] = cookie
-            }
+            guard matches(name: cookie.name, domain: cookie.domain),
+                  !cookie.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  (cookie.expiresDate ?? .distantFuture) > now else { continue }
+            let prefix = cookie.path.hasSuffix("/") ? cookie.path : cookie.path + "/"
+            guard path == cookie.path || path.hasPrefix(prefix) else { continue }
+            if let current = selected[cookie.name], sortKey(current) > sortKey(cookie) { continue }
+            selected[cookie.name] = cookie
         }
-        guard requiredCookieNames.isSubset(of: Set(selected.keys)) else { return nil }
-        return selected.keys.sorted().compactMap { name in
-            selected[name].map { "\($0.name)=\($0.value)" }
-        }.joined(separator: "; ")
+        return joined(selected.mapValues(\.value))
+    }
+
+    /// 带 `name=value;` 结构或 serviceToken Cookie 名的串是 Cookie（含已失效的旧版），不是 API Key。
+    static func looksLikeCookie(_ raw: String) -> Bool {
+        let text = normalizeInput(raw) ?? raw
+        return text.contains("serviceToken=") || (text.contains(";") && text.contains("="))
+    }
+
+    private static func joined(_ values: [String: String]) -> String? {
+        guard requiredCookieNames.isSubset(of: Set(values.keys)) else { return nil }
+        return values.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
     }
 
     private static func normalizeInput(_ raw: String?) -> String? {
@@ -220,25 +233,8 @@ nonisolated enum MiMoCookieHeader {
         return value.isEmpty ? nil : value
     }
 
-    private static func matches(_ cookie: HTTPCookie, _ url: URL) -> Bool {
-        guard let host = url.host else { return false }
-        let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        guard host == domain || host.hasSuffix(".\(domain)") else { return false }
-        let cookiePath = cookie.path.isEmpty ? "/" : cookie.path
-        let requestPath = url.path.isEmpty ? "/" : url.path
-        if requestPath == cookiePath { return true }
-        guard requestPath.hasPrefix(cookiePath) else { return false }
-        if cookiePath == "/" || cookiePath.hasSuffix("/") { return true }
-        let boundary = requestPath.index(requestPath.startIndex, offsetBy: cookiePath.count)
-        return boundary == requestPath.endIndex || requestPath[boundary] == "/"
-    }
-
-    private static func sortKey(_ cookie: HTTPCookie) -> (Int, Int, Date) {
-        (
-            cookie.path.count,
-            cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).count,
-            cookie.expiresDate ?? .distantPast
-        )
+    private static func sortKey(_ cookie: HTTPCookie) -> (Int, Date) {
+        (cookie.path.count, cookie.expiresDate ?? .distantPast)
     }
 }
 
@@ -246,8 +242,8 @@ nonisolated enum MiMoUsageFetcher {
     static let apiURLKey = "MIMO_API_URL"
     static let apiKeyEnvironmentKey = "MIMO_API_KEY"
     static let tokenPlanRegionEnvironmentKey = "MIMO_TOKEN_PLAN_REGION"
-    static let defaultBaseURL = URL(string: "https://platform.xiaomimimo.com/api/v1")!
-    private static let cookieDomains = ["platform.xiaomimimo.com", "xiaomimimo.com"]
+    static let defaultBaseURL = URL(string: "https://mimo.mi.com/api/v1")!
+    private static let cookieDomains = ["mimo.mi.com", "mi.com"]
     private static let requestTimeout: TimeInterval = 15
 
     static func resolvedAPIKey(
@@ -260,7 +256,9 @@ nonisolated enum MiMoUsageFetcher {
                (value.first == "\"" && value.last == "\"" || value.first == "'" && value.last == "'") {
                 value = String(value.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            if !value.isEmpty, MiMoCookieHeader.normalized(from: value) == nil {
+            // 升级前保存的旧 Cookie 整串不是 API Key，不能当 Bearer 发出去；忽略后自动模式会重新走浏览器会话
+            if !value.isEmpty, MiMoCookieHeader.normalized(from: value) == nil,
+               !MiMoCookieHeader.looksLikeCookie(value) {
                 return value
             }
         }
@@ -609,9 +607,9 @@ nonisolated enum MiMoUsageFetcher {
         request.setValue(cookie, forHTTPHeaderField: "Cookie")
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         request.setValue("UTC+01:00", forHTTPHeaderField: "x-timeZone")
-        request.setValue("https://platform.xiaomimimo.com", forHTTPHeaderField: "Origin")
+        request.setValue("https://mimo.mi.com", forHTTPHeaderField: "Origin")
         request.setValue(
-            "https://platform.xiaomimimo.com/#/console/balance",
+            "https://mimo.mi.com/platform/console/balance",
             forHTTPHeaderField: "Referer"
         )
         request.setValue(
@@ -637,7 +635,7 @@ nonisolated enum MiMoUsageFetcher {
     }
 
     private static func automaticCookieHeaders() -> [String] {
-        let query = BrowserCookieQuery(domains: cookieDomains)
+        let query = BrowserCookieQuery(domains: cookieDomains, domainMatch: .exact)
         let client = BrowserCookieClient()
         let browsers: [Browser] = [.safari, .chrome, .chromeBeta, .chromeCanary, .firefox, .edge]
         var result: [String] = []
@@ -651,8 +649,12 @@ nonisolated enum MiMoUsageFetcher {
             }
             let groups = Dictionary(grouping: sources, by: { $0.store.profile.id })
             for group in groups.values {
+                // 转成 HTTPCookie 会丢失 host-only 信息；只有域 Cookie 的 userId 才会发到 MiMo
                 let cookies = group.flatMap {
-                    BrowserCookieClient.makeHTTPCookies($0.records, origin: query.origin)
+                    BrowserCookieClient.makeHTTPCookies(
+                        $0.records.filter { $0.name != "userId" || $0.scope == .domain },
+                        origin: query.origin
+                    )
                 }
                 if let header = MiMoCookieHeader.header(from: cookies), !result.contains(header) {
                     result.append(header)
@@ -835,17 +837,14 @@ nonisolated enum MiMoFirefoxSessionCookieImporter {
 
     private static func cookieRecord(_ value: [String: Any], now: Date) -> BrowserCookieRecord? {
         guard let name = value["name"] as? String,
-              MiMoCookieHeader.knownCookieNames.contains(name),
+              let host = (value["host"] as? String) ?? (value["domain"] as? String),
+              MiMoCookieHeader.matches(name: name, domain: host),
+              name != "userId" || host.hasPrefix("."),
               let cookieValue = value["value"] as? String,
               !cookieValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let host = (value["host"] as? String) ?? (value["domain"] as? String),
               defaultOriginAttributes(value)
         else { return nil }
         let domain = host.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        let lower = domain.lowercased()
-        guard lower == "xiaomimimo.com" || lower == "platform.xiaomimimo.com"
-                || lower.hasSuffix(".xiaomimimo.com")
-        else { return nil }
         let expiry = expiryDate(value["expires"] ?? value["expiry"])
         if let expiry, expiry < now { return nil }
         return BrowserCookieRecord(
@@ -855,7 +854,8 @@ nonisolated enum MiMoFirefoxSessionCookieImporter {
             value: cookieValue,
             expires: expiry,
             isSecure: value["secure"] as? Bool ?? false,
-            isHTTPOnly: (value["httponly"] as? Bool) ?? (value["httpOnly"] as? Bool) ?? false
+            isHTTPOnly: (value["httponly"] as? Bool) ?? (value["httpOnly"] as? Bool) ?? false,
+            scope: host.hasPrefix(".") ? .domain : .hostOnly
         )
     }
 

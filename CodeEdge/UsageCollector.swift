@@ -1336,11 +1336,14 @@ actor UsageCollector: UsageCollecting {
         }.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasWebSession = webCredential != nil || !cachedCookie.isEmpty || allowBrowserCookieImport
         let configuredBinary = configuration.command.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasCLI = ClaudeCLIUsageFetcher.resolveBinary(
+        let claudeBinary = ClaudeCLIUsageFetcher.resolveBinary(
             configuredBinary: configuredBinary.isEmpty ? nil : configuredBinary,
             environment: environment,
             homeDirectory: FileManager.default.homeDirectoryForCurrentUser
-        ) != nil
+        )
+        let hasCLI = claudeBinary != nil
+        // 读不到已安装版本时回落到默认版本号。
+        let claudeVersion = claudeBinary.flatMap(ClaudeCLIUsageFetcher.installedVersion(binaryPath:)) ?? "2.1.0"
 
         let sources: [ClaudeUsageDataSource]
         switch configuration.source {
@@ -1400,7 +1403,8 @@ actor UsageCollector: UsageCollecting {
                         return completed(try await Self.fetchClaudeOAuthUsage(
                             secret: credential,
                             descriptor: descriptor,
-                            session: session
+                            session: session,
+                            claudeVersion: claudeVersion
                         ))
                     } catch UsageCollectionError.requestFailed(401) {
                         guard credential == local,
@@ -1413,7 +1417,8 @@ actor UsageCollector: UsageCollecting {
                         return completed(try await Self.fetchClaudeOAuthUsage(
                             secret: renewed,
                             descriptor: descriptor,
-                            session: session
+                            session: session,
+                            claudeVersion: claudeVersion
                         ))
                     }
                 case .adminAPI:
