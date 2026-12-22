@@ -11,6 +11,7 @@ nonisolated enum GrokUsageError: LocalizedError, Equatable {
     case rpcFailed(Int, String)
     case parseFailed
     case teamUsageUnsupported
+    case modelEndpoint
 
     var errorDescription: String? {
         switch self {
@@ -32,6 +33,8 @@ nonisolated enum GrokUsageError: LocalizedError, Equatable {
             AppLocalization.text("无法解析 Grok 用量", "Could not parse Grok usage")
         case .teamUsageUnsupported:
             AppLocalization.text("当前 Grok 账单接口不提供团队用量", "Grok team usage is unavailable from the current billing surface")
+        case .modelEndpoint:
+            AppLocalization.text("Grok CLI 只返回了 modelEndpoint，没有额度，请改用 SuperGrok OAuth 令牌或浏览器 Cookie", "Grok CLI returned modelEndpoint without quota. Use a SuperGrok OAuth token or browser cookies")
         }
     }
 }
@@ -243,7 +246,7 @@ nonisolated enum GrokUsageFetcher {
         cacheUpdate: @escaping @Sendable (String?) async -> Void = { _ in },
         cliLoader: @escaping CLILoader = runCLI
     ) async throws -> ProviderUsage {
-        let local = scanLocalUsage(environment: environment, now: now)
+        let local = GrokLocalUsageScanner.scan(environment: environment, now: now)
         let route = GrokCredentialRoute.resolve(credential)
         let credentials = resolvedCredentials(route: route, environment: environment)
 
@@ -286,8 +289,16 @@ nonisolated enum GrokUsageFetcher {
             }
         case .automatic:
             var cliMethodMissing = false
-            func recoverViaUsageCommand() async throws -> ProviderUsage? {
-                guard cliMethodMissing, let recovered = await usageCommandSnapshot(environment: environment) else { return nil }
+            func recoverViaUsageCommand(after previous: Error) async throws -> ProviderUsage? {
+                guard cliMethodMissing else { return nil }
+                let snapshot: GrokBillingSnapshot?
+                do { snapshot = try await usageCommandSnapshot(environment: environment) }
+                catch GrokUsageError.modelEndpoint {
+                    // 只用来解释缺登录，不盖住更具体的账单错误。
+                    if previous as? GrokUsageError == .missingCredentials { throw GrokUsageError.modelEndpoint }
+                    return nil
+                }
+                guard let recovered = snapshot else { return nil }
                 return usage(try await cliBilling(recovered, credentials: credentials, session: session), credentials: credentials)
             }
             do {
@@ -309,7 +320,7 @@ nonisolated enum GrokUsageFetcher {
                 } catch is CancellationError { throw CancellationError() }
                 catch {
                     // 手动 Cookie 失败后仍要走最后的 `grok usage` 恢复。
-                    if let recovered = try await recoverViaUsageCommand() { return recovered }
+                    if let recovered = try await recoverViaUsageCommand(after: error) { return recovered }
                     throw error
                 }
             }
@@ -339,7 +350,7 @@ nonisolated enum GrokUsageFetcher {
                 catch { lastError = error }
             }
             // CLI 没有账单方法（-32601）时，其余来源都失败后才读 `grok usage --json`，和上游顺序一致。
-            if let recovered = try await recoverViaUsageCommand() { return recovered }
+            if let recovered = try await recoverViaUsageCommand(after: lastError) { return recovered }
             throw lastError
         default:
             throw GrokUsageError.missingCredentials
@@ -430,7 +441,7 @@ nonisolated enum GrokUsageFetcher {
         snapshot: GrokBillingSnapshot,
         credentials: GrokCredentials?,
         windowMinutes: Int?,
-        local: (today: Int64?, last30: Int64?),
+        local: LocalTokenUsageSummary?,
         now: Date,
         language: AppLanguage = AppLocalization.currentLanguage
     ) -> ProviderUsage {
@@ -451,12 +462,14 @@ nonisolated enum GrokUsageFetcher {
             id: ProviderID(rawValue: "grok"), state: .ready, windows: windows,
             balance: snapshot.prepaidBalanceUSD.map { String(format: "$%.2f", $0) },
             plan: plan,
-            today: local.today.map { DailyTokenUsage(tokens: $0, valueUSD: nil) },
-            last30Days: local.last30.map { DailyTokenUsage(tokens: $0, valueUSD: nil) },
+            today: local?.today,
+            last30Days: local?.last30Days,
+            last30DaysDaily: local?.last30DaysDaily ?? [],
             details: [], updatedAt: now,
             message: snapshot.usedPercent == nil
                 ? AppLocalization.text("Grok 账单没有报告用量百分比", "Grok billing did not report a usage percentage", language: language)
-                : nil)
+                : nil,
+            todayByModel: local?.todayByModel)
     }
 
     static func windowLabel(minutes: Int?, reset: Date?, now: Date, language: AppLanguage) -> String {
@@ -638,7 +651,7 @@ nonisolated enum GrokUsageFetcher {
 
     private static func teamIdentityUsage(
         credentials: GrokCredentials,
-        local: (today: Int64?, last30: Int64?),
+        local: LocalTokenUsageSummary?,
         now: Date,
         session: URLSession
     ) async -> ProviderUsage {
@@ -661,12 +674,12 @@ nonisolated enum GrokUsageFetcher {
     ) async throws -> GrokBillingSnapshot {
         do { return try await loader(environment) }
         catch let GrokUsageError.cliFailure(message, code) where code == -32601 && credentials?.isTeam != true {
-            if let recovered = await usageCommandSnapshot(environment: environment) { return recovered }
+            if let recovered = try await usageCommandSnapshot(environment: environment) { return recovered }
             throw GrokUsageError.cliFailure(message, code: code)
         }
     }
 
-    private static func usageCommandSnapshot(environment: [String: String]) async -> GrokBillingSnapshot? {
+    private static func usageCommandSnapshot(environment: [String: String]) async throws -> GrokBillingSnapshot? {
         guard let executable = cliExecutable(environment: environment) else { return nil }
         let process = Process(); let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
@@ -683,14 +696,16 @@ nonisolated enum GrokUsageFetcher {
         defer { timeout.cancel() }
         let data = await Task.detached { output.fileHandleForReading.readDataToEndOfFile() }.value
         guard !Task.isCancelled, data.count <= 128 * 1024 else { return nil }
-        return parseUsageCommand(data)
+        return try parseUsageCommand(data)
     }
 
     /// 只接受 status 为 ok、partialFailure 为 null、usedPercent 在 0...100 的结果；
     /// weekly 明确是 10080 分钟，其他周期不猜窗口长度。
-    static func parseUsageCommand(_ data: Data) -> GrokBillingSnapshot? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              json["status"] as? String == "ok",
+    static func parseUsageCommand(_ data: Data) throws -> GrokBillingSnapshot? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        // 只有 status 的回复没有额度，要说明原因。
+        if json["status"] as? String == "modelEndpoint" { throw GrokUsageError.modelEndpoint }
+        guard json["status"] as? String == "ok",
               json["partialFailure"] is NSNull,
               let number = json["usedPercent"] as? NSNumber,
               CFGetTypeID(number) != CFBooleanGetTypeID(),
@@ -855,61 +870,6 @@ nonisolated enum GrokUsageFetcher {
             if FileManager.default.isExecutableFile(atPath: path) { return path }
         }
         return nil
-    }
-
-    static func scanLocalUsage(environment: [String: String], now: Date) -> (today: Int64?, last30: Int64?) {
-        let root = GrokCredentialsStore.authURL(environment: environment).deletingLastPathComponent()
-            .appendingPathComponent("sessions")
-        guard let iterator = FileManager.default.enumerator(
-            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
-            return (nil, nil)
-        }
-        let calendar = Calendar.current; let today = calendar.startOfDay(for: now)
-        let cutoff = calendar.date(byAdding: .day, value: -29, to: today) ?? today
-        let end = calendar.date(byAdding: .day, value: 1, to: today) ?? now
-        var todayTokens: Int64 = 0; var total: Int64 = 0; var any = false
-        while let sessionURL = iterator.nextObject() as? URL {
-            guard iterator.level == 2 else { continue }
-            iterator.skipDescendants()
-            guard (try? sessionURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
-            // usage.json 记录了每一轮，按轮次的结束时间计入；signals.json 压缩后会丢掉大部分 Token，只作兜底。
-            if let turns = usageTurns(in: sessionURL, notBefore: cutoff) {
-                for turn in turns where turn.endedAt >= cutoff && turn.endedAt < end {
-                    total += turn.tokens; any = true
-                    if calendar.startOfDay(for: turn.endedAt) == today { todayTokens += turn.tokens }
-                }
-                continue
-            }
-            let url = sessionURL.appendingPathComponent("signals.json")
-            let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-            guard date >= cutoff, date < end, let data = try? Data(contentsOf: url),
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            let tokens = Int64(root["totalTokensBeforeCompaction"] as? Int ?? 0)
-                + Int64(root["contextTokensUsed"] as? Int ?? 0)
-            total += tokens; any = true
-            if calendar.startOfDay(for: date) == today { todayTokens += tokens }
-        }
-        return (any && todayTokens > 0 ? todayTokens : nil, any ? total : nil)
-    }
-
-    // usage.json 不存在、早于统计窗口或没有可读的轮次时返回 nil，改用 signals.json。
-    private static func usageTurns(in session: URL, notBefore cutoff: Date) -> [(endedAt: Date, tokens: Int64)]? {
-        let url = session.appendingPathComponent("usage.json")
-        guard let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-              modified >= cutoff,
-              let data = try? Data(contentsOf: url),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let records = root["turns"] as? [[String: Any]] else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let plain = ISO8601DateFormatter()
-        let turns = records.compactMap { record -> (endedAt: Date, tokens: Int64)? in
-            guard let text = record["endedAt"] as? String,
-                  let endedAt = fractional.date(from: text) ?? plain.date(from: text),
-                  let tokens = record["totalTokens"] as? Int, tokens >= 0 else { return nil }
-            return (endedAt, Int64(tokens))
-        }
-        return turns.isEmpty ? nil : turns
     }
 
     private static func frames(_ data: Data) -> [Data] {

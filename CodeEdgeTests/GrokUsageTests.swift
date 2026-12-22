@@ -127,7 +127,10 @@ struct GrokUsageTests {
             snapshot: .init(usedPercent: 40, resetsAt: now.addingTimeInterval(6 * 86400), plan: "SUPERGROK_HEAVY"),
             credentials: nil,
             windowMinutes: nil,
-            local: (today: 10, last30: 20),
+            local: LocalTokenUsageSummary(
+                today: DailyTokenUsage(tokens: 10, valueUSD: nil),
+                last30Days: DailyTokenUsage(tokens: 20, valueUSD: nil),
+                currentWeek: nil, last30DaysDaily: []),
             now: now,
             language: .english)
         #expect(known.windows.count == 1)
@@ -145,7 +148,7 @@ struct GrokUsageTests {
             snapshot: .init(usedPercent: nil, resetsAt: now.addingTimeInterval(6 * 86400)),
             credentials: nil,
             windowMinutes: nil,
-            local: (nil, nil),
+            local: nil,
             now: now,
             language: .english)
         #expect(unknown.windows.isEmpty)
@@ -632,28 +635,28 @@ struct GrokUsageTests {
     @Test(arguments: ["0", "1", "0.0", "1.0"])
     func usageCommandAcceptsNumericZeroAndOne(literal: String) throws {
         let json = #"{"status":"ok","period":"weekly","usedPercent":\#(literal),"partialFailure":null}"#
-        let snapshot = try #require(GrokUsageFetcher.parseUsageCommand(Data(json.utf8)))
+        let snapshot = try #require(try GrokUsageFetcher.parseUsageCommand(Data(json.utf8)))
         #expect(snapshot.usedPercent == Double(literal))
         #expect(snapshot.windowMinutes == 10080)
     }
 
     @Test(arguments: ["true", "false", "null", "-1", "101", "\"50\""])
-    func usageCommandRejectsInvalidPercent(literal: String) {
+    func usageCommandRejectsInvalidPercent(literal: String) throws {
         let json = #"{"status":"ok","period":"weekly","usedPercent":\#(literal),"partialFailure":null}"#
-        #expect(GrokUsageFetcher.parseUsageCommand(Data(json.utf8)) == nil)
+        #expect(try GrokUsageFetcher.parseUsageCommand(Data(json.utf8)) == nil)
     }
 
     @Test
-    func usageCommandRejectsPartialFailureAndNonOkStatus() {
-        #expect(GrokUsageFetcher.parseUsageCommand(Data(#"{"status":"ok","usedPercent":5,"partialFailure":{"x":1}}"#.utf8)) == nil)
-        #expect(GrokUsageFetcher.parseUsageCommand(Data(#"{"status":"error","usedPercent":5,"partialFailure":null}"#.utf8)) == nil)
-        #expect(GrokUsageFetcher.parseUsageCommand(Data(#"{"status":"ok","usedPercent":5}"#.utf8)) == nil)
+    func usageCommandRejectsPartialFailureAndNonOkStatus() throws {
+        #expect(try GrokUsageFetcher.parseUsageCommand(Data(#"{"status":"ok","usedPercent":5,"partialFailure":{"x":1}}"#.utf8)) == nil)
+        #expect(try GrokUsageFetcher.parseUsageCommand(Data(#"{"status":"error","usedPercent":5,"partialFailure":null}"#.utf8)) == nil)
+        #expect(try GrokUsageFetcher.parseUsageCommand(Data(#"{"status":"ok","usedPercent":5}"#.utf8)) == nil)
     }
 
     @Test
     func usageCommandUnknownPeriodHasNoWindowLength() throws {
         let json = #"{"status":"ok","period":"monthly","usedPercent":5,"partialFailure":null}"#
-        #expect(try #require(GrokUsageFetcher.parseUsageCommand(Data(json.utf8))).windowMinutes == nil)
+        #expect(try #require(try GrokUsageFetcher.parseUsageCommand(Data(json.utf8))).windowMinutes == nil)
     }
 
     @Test
@@ -664,10 +667,10 @@ struct GrokUsageTests {
         try Self.writeSignals(in: session, tokens: 100, modified: now)
         try Self.writeUsageTurns(in: session, turns: [(now, 4000), (now, 1000)], modified: now)
 
-        let local = GrokUsageFetcher.scanLocalUsage(environment: ["GROK_HOME": home.path], now: now)
+        let local = GrokLocalUsageScanner.scan(environment: ["GROK_HOME": home.path], now: now)
 
-        #expect(local.today == 5000)
-        #expect(local.last30 == 5000)
+        #expect(local?.today?.tokens == 5000)
+        #expect(local?.last30Days?.tokens == 5000)
     }
 
     @Test
@@ -680,10 +683,10 @@ struct GrokUsageTests {
         let outside = try #require(calendar.date(byAdding: .day, value: -30, to: now))
         try Self.writeUsageTurns(in: session, turns: [(outside, 9000), (yesterday, 300), (now, 200)], modified: now)
 
-        let local = GrokUsageFetcher.scanLocalUsage(environment: ["GROK_HOME": home.path], now: now)
+        let local = GrokLocalUsageScanner.scan(environment: ["GROK_HOME": home.path], now: now)
 
-        #expect(local.today == 200)
-        #expect(local.last30 == 500)
+        #expect(local?.today?.tokens == 200)
+        #expect(local?.last30Days?.tokens == 500)
     }
 
     @Test
@@ -695,10 +698,9 @@ struct GrokUsageTests {
         try Self.writeSignals(in: session, tokens: 100, modified: now)
         try Self.writeUsageTurns(in: session, turns: [(outside, 5000)], modified: now)
 
-        let local = GrokUsageFetcher.scanLocalUsage(environment: ["GROK_HOME": home.path], now: now)
+        let local = GrokLocalUsageScanner.scan(environment: ["GROK_HOME": home.path], now: now)
 
-        #expect(local.today == nil)
-        #expect(local.last30 == nil)
+        #expect(local == nil)
     }
 
     @Test(arguments: ["not json", #"{"session":{}}"#, #"{"turns":[]}"#, #"{"turns":[{"totalTokens":5}]}"#])
@@ -709,9 +711,173 @@ struct GrokUsageTests {
         try Self.writeSignals(in: session, tokens: 100, modified: now)
         try contents.write(to: session.appendingPathComponent("usage.json"), atomically: true, encoding: .utf8)
 
-        let local = GrokUsageFetcher.scanLocalUsage(environment: ["GROK_HOME": home.path], now: now)
+        let local = GrokLocalUsageScanner.scan(environment: ["GROK_HOME": home.path], now: now)
 
-        #expect(local.last30 == 100)
+        #expect(local?.last30Days?.tokens == 100)
+    }
+
+    @Test
+    func modelEndpointExplainsOnlyAMissingLogin() async throws {
+        let (root, environment) = try Self.makeUsageFallbackCLI(usageLine: #"{"status":"modelEndpoint"}"#)
+        defer { try? FileManager.default.removeItem(at: root) }
+        GrokTestURLProtocol.handler = { _ in (500, Data("billing down".utf8), [:]) }
+        defer { GrokTestURLProtocol.handler = nil }
+        func fetch(_ source: ProviderSource, credential: String? = nil) async throws -> ProviderUsage {
+            try await GrokUsageFetcher.fetch(
+                source: source, credential: credential, cachedCookie: nil, allowBrowserImport: false,
+                session: Self.session(), environment: environment,
+                cliLoader: { _ in throw GrokUsageError.cliFailure("Method not found", code: -32601) })
+        }
+        await #expect(throws: GrokUsageError.modelEndpoint) { _ = try await fetch(.account) }
+        await #expect(throws: GrokUsageError.modelEndpoint) { _ = try await fetch(.automatic) }
+        // 有登录但账单接口报错时，保留那个更具体的错误。
+        await #expect(throws: GrokUsageError.requestFailed(500, "billing down")) {
+            _ = try await fetch(.automatic, credential: "oauth-token")
+        }
+    }
+
+    @Test
+    func localUsagePricesOnlyVerifiableTurns() throws {
+        let (home, session) = try Self.makeGrokSession()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date(timeIntervalSince1970: 1_787_079_600)
+        // 长上下文单次调用：10 万新输入、90 万缓存、5 万输出 = 0.4 + 0.9 + 0.6。
+        let good = Self.turn(now, 1_050_000, model: "grok-4.7-build",
+                             #""inputTokens":1000000,"cachedReadTokens":900000,"outputTokens":50000,"modelCalls":1,"costUsdTicks":1"#)
+        try Self.writeRecords(in: session, [good], modified: now)
+        #expect(try Self.scan(home, now).today?.valueUSD.map { abs($0 - 1.9) < 1e-9 } == true)
+
+        let unpriceable = [
+            #""inputTokens":200000,"cachedReadTokens":0,"outputTokens":0,"modelCalls":2"#,
+            #""inputTokens":200000,"cachedReadTokens":0,"outputTokens":0"#,
+            #""inputTokens":199999,"cachedReadTokens":200000,"outputTokens":1,"modelCalls":1"#,
+            #""inputTokens":199999,"cachedReadTokens":true,"outputTokens":1,"modelCalls":1"#,
+            #""inputTokens":199999,"outputTokens":1,"modelCalls":1"#,
+            #""inputTokens":100,"cachedReadTokens":0,"outputTokens":1,"modelCalls":1"#,
+            #""inputTokens":199999,"cachedReadTokens":0,"outputTokens":1,"cacheCreationTokens":1,"modelCalls":1"#,
+        ]
+        for (index, counters) in unpriceable.enumerated() {
+            try Self.writeRecords(in: session, [good, Self.turn(now, 200_000, model: "grok-4.7", counters)],
+                                  modified: now.addingTimeInterval(TimeInterval(index + 1)))
+            let today = try #require(try Self.scan(home, now).today)
+            #expect(today.tokens == 1_250_000)
+            #expect(today.valueUSD == nil, "\(counters)")
+            #expect(today.partialValueUSD.map { abs($0 - 1.9) < 1e-9 } == true, "\(counters)")
+        }
+    }
+
+    @Test
+    func localUsageCountsMigratedSessionsOnce() throws {
+        let (home, legacy) = try Self.makeGrokSession()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let modern = home.appendingPathComponent("agent-host/sessions/session-a")
+        try FileManager.default.createDirectory(at: modern, withIntermediateDirectories: true)
+        let now = Date(timeIntervalSince1970: 1_787_079_600)
+        let priced = Self.turn(now, 100, model: "grok-4.7", #""inputTokens":100,"cachedReadTokens":0,"outputTokens":0"#)
+        try Self.writeRecords(in: legacy, [priced, Self.turn(now, 40, model: "grok-4.7")], modified: now)
+        try Self.writeRecords(in: modern, [Self.turn(now, 100, model: "grok-4.7")], modified: now)
+
+        let local = try Self.scan(home, now)
+
+        #expect(local.last30Days?.tokens == 140)
+        // 旧目录那份带价格的副本要保留价格。
+        #expect(local.last30Days?.partialValueUSD.map { abs($0 - 0.0002) < 1e-12 } == true)
+        #expect(local.todayByModel?.map(\.tokens) == [140])
+    }
+
+    @Test
+    func localUsageDoesNotCountSubagentTokensAlreadyInTheParent() throws {
+        let (home, parent) = try Self.makeGrokSession()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let child = home.appendingPathComponent("sessions/project/child")
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        try Data(#"{"session_kind":"subagent_fork","parent_session_id":"session-a"}"#.utf8)
+            .write(to: child.appendingPathComponent("summary.json"))
+        let now = Date(timeIntervalSince1970: 1_787_079_600)
+        try Self.writeRecords(in: child, [
+            Self.turn(now, 100, model: "grok-4.7", #""inputTokens":100,"cachedReadTokens":0,"outputTokens":0"#),
+        ], modified: now)
+
+        // 父轮次没有价格：Token 只算父轮次，金额补子代理的。
+        try Self.writeRecords(in: parent, [Self.turn(now.addingTimeInterval(1800), 400, model: "grok-4.7")], modified: now)
+        var local = try Self.scan(home, now.addingTimeInterval(1800))
+        #expect(local.last30Days?.tokens == 400)
+        #expect(local.last30Days?.valueUSD == nil)
+        #expect(local.last30Days?.partialValueUSD.map { abs($0 - 0.0002) < 1e-12 } == true)
+
+        // 父轮次已经计价：子代理的金额也不能再加。账本认不出具体并了哪一轮，金额只作下限。
+        try Self.writeRecords(in: parent, [
+            Self.turn(now.addingTimeInterval(10), 400, model: "grok-4.7", #""inputTokens":400,"cachedReadTokens":0,"outputTokens":0"#),
+        ], modified: now.addingTimeInterval(1))
+        local = try Self.scan(home, now)
+        #expect(local.last30Days?.tokens == 400)
+        #expect(local.last30Days?.partialValueUSD.map { abs($0 - 0.0008) < 1e-12 } == true)
+
+        // 超过 30 分钟按续开的会话算，分开计。
+        try Self.writeRecords(in: parent, [Self.turn(now.addingTimeInterval(1801), 400, model: "grok-4.7")], modified: now.addingTimeInterval(2))
+        local = try Self.scan(home, now.addingTimeInterval(1801))
+        #expect(local.last30Days?.tokens == 500)
+        #expect(local.last30Days?.valueUSD == nil)
+    }
+
+    @Test
+    func subagentWithUnreadableSummaryIsNotCountedOnTopOfItsParent() throws {
+        let (home, parent) = try Self.makeGrokSession()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let child = home.appendingPathComponent("sessions/project/child")
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        let summary = child.appendingPathComponent("summary.json")
+        try Data(#"{"session_kind":"subag"#.utf8).write(to: summary)
+        let now = Date(timeIntervalSince1970: 1_787_079_600)
+        let counters = #""inputTokens":100,"cachedReadTokens":0,"outputTokens":0"#
+        try Self.writeRecords(in: child, [Self.turn(now, 100, model: "grok-4.7", counters)], modified: now)
+        try Self.writeRecords(in: parent, [Self.turn(now.addingTimeInterval(10), 400, model: "grok-4.7")], modified: now)
+
+        var local = try Self.scan(home, now)
+        #expect(local.last30Days?.tokens == 400)
+        #expect(local.last30Days?.valueUSD == nil)
+
+        // 写完整之后要能重新读到，不能一直停在读失败的结果上。
+        try Data(#"{"session_kind":"subagent","parent_session_id":"session-a"}"#.utf8).write(to: summary)
+        local = try Self.scan(home, now)
+        #expect(local.last30Days?.tokens == 400)
+        #expect(local.last30Days?.partialValueUSD.map { abs($0 - 0.0002) < 1e-12 } == true)
+    }
+
+    @Test
+    func localUsageDoesNotClaimZeroWhenSomethingCouldNotBeRead() throws {
+        let (home, session) = try Self.makeGrokSession()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let broken = home.appendingPathComponent("sessions/project/broken")
+        try FileManager.default.createDirectory(at: broken, withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: broken.appendingPathComponent("usage.json"))
+        let now = Date()
+        let yesterday = try #require(Calendar.current.date(byAdding: .day, value: -1, to: now))
+        try Self.writeRecords(in: session, [
+            Self.turn(yesterday, 100, model: "grok-4.7", #""inputTokens":100,"cachedReadTokens":0,"outputTokens":0"#),
+        ], modified: now)
+
+        let local = try Self.scan(home, now)
+
+        #expect(local.today == nil)
+        #expect(local.last30Days?.valueUSD == nil)
+        #expect(local.last30Days?.partialValueUSD != nil)
+    }
+
+    private static func scan(_ home: URL, _ now: Date) throws -> LocalTokenUsageSummary {
+        try #require(GrokLocalUsageScanner.scan(environment: ["GROK_HOME": home.path], now: now))
+    }
+
+    private static func turn(_ date: Date, _ tokens: Int, model: String, _ counters: String? = nil) -> String {
+        let timestamp = ISO8601DateFormatter().string(from: date)
+        let extra = counters.map { ",\($0)" } ?? ""
+        return #"{"endedAt":"\#(timestamp)","totalTokens":\#(tokens),"primaryModelId":"\#(model)"\#(extra)}"#
+    }
+
+    private static func writeRecords(in session: URL, _ turns: [String], modified: Date) throws {
+        let url = session.appendingPathComponent("usage.json")
+        try Data(#"{"turns":[\#(turns.joined(separator: ","))]}"#.utf8).write(to: url)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
     }
 
     private static func makeGrokSession() throws -> (URL, URL) {

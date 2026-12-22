@@ -292,7 +292,7 @@ struct CodexBarSync0850Tests {
             ),
             credentials: nil,
             windowMinutes: nil,
-            local: (nil, nil),
+            local: nil,
             now: Date()
         )
         #expect(usage.balance == "$0.00")
