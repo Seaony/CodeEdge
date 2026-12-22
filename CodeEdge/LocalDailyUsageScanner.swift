@@ -739,7 +739,7 @@ actor LocalDailyUsageScanner {
     }
 
     private struct ClaudeFileState: Codable {
-        static let currentParserVersion = 5
+        static let currentParserVersion = 6
 
         var parserVersion = currentParserVersion
         var size: UInt64 = 0

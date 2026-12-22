@@ -33,6 +33,19 @@ struct LocalDailyUsageScannerTests {
     }
 
     @Test
+    func randomToolIDContainingGcpStaysInClaudeUsage() async throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = Date()
+        var entry = claudeEntry(model: "claude-sonnet-4-6", input: 100, output: 10, now: now)
+        entry["wireToolInputs"] = ["toolu_01ARgcPZirfD": ["path": "a"], "toolu_01argcpzirfd": ["path": "b"]]
+        try writeLines([entry], to: home.appending(path: ".claude/projects/sample/usage.jsonl"))
+
+        let usage = await scan(LocalDailyUsageScanner(cacheDirectory: home.appending(path: "cache")), provider: "claude", home: home, now: now)
+        #expect(usage?.today?.tokens == 110)
+    }
+
+    @Test
     func independentSessionsWithEqualTokenVectorsBothCount() async throws {
         let home = try temporaryHome()
         defer { try? FileManager.default.removeItem(at: home) }

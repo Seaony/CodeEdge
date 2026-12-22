@@ -400,7 +400,9 @@ nonisolated enum VertexAILogClassifier {
     private static func containsMarker(_ dictionary: [String: Any]) -> Bool {
         for (key, value) in dictionary {
             let normalizedKey = key.lowercased()
-            if normalizedKey.contains("vertex") || normalizedKey.contains("gcp") { return true }
+            // 工具编号是随机串，碰巧含 gcp 不代表是 Vertex。
+            if !normalizedKey.hasPrefix("toolu_"),
+               normalizedKey.contains("vertex") || normalizedKey.contains("gcp") { return true }
             if providerKeys.contains(normalizedKey),
                let text = value as? String,
                text.lowercased().contains("vertex") {
