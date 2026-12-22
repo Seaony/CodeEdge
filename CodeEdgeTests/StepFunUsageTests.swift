@@ -356,6 +356,8 @@ struct StepFunUsageTests {
     @Test(arguments: [
         #"{"status":1,"subscription_credit_left_rate":""}"#,
         #"{"status":1,"plan_credit_rate_limit":{"topup_credit_left_rate":"n/a"}}"#,
+        #"{"status":1,"plan_family":2,"plan_credit_rate_limit":{"subscription_credit_left_rate":""}}"#,
+        #"{"status":1,"five_hour_usage_left_rate":0,"five_hour_usage_reset_time":"0","weekly_usage_left_rate":0,"weekly_usage_reset_time":"0","plan_credit_rate_limit":{"subscription_credit_left_rate":""}}"#,
         #"{"status":1,"five_hour_usage_left_rate":"","five_hour_usage_reset_time":"1746000000","weekly_usage_left_rate":0.6,"weekly_usage_reset_time":"1746500000"}"#,
     ])
     func unreadableRateFailsInsteadOfShowingAnExhaustedQuota(body: String) {

@@ -172,14 +172,18 @@ nonisolated struct StepFunRateLimitResponse: Decodable, Sendable, Equatable {
 
     var isSuccess: Bool { status == 1 }
 
+    // 只看字段在不在，读不读得出另外判断。
+    var hasCreditPool: Bool {
+        subscriptionCreditLeftRate != nil
+            || planCreditRateLimit?.subscriptionCreditLeftRate != nil
+            || planCreditRateLimit?.topupCreditLeftRate != nil
+            || !(planCreditRateLimit?.creditBuckets?.isEmpty ?? true)
+    }
+
     var isCreditPlan: Bool {
         let hasLiveWindow = (fiveHourUsageResetTime?.value ?? 0) > 0
             || (weeklyUsageResetTime?.value ?? 0) > 0
         if hasLiveWindow { return false }
-        let hasCreditPool = subscriptionCreditLeftRate?.value != nil
-            || planCreditRateLimit?.subscriptionCreditLeftRate?.value != nil
-            || planCreditRateLimit?.topupCreditLeftRate?.value != nil
-            || !(planCreditRateLimit?.creditBuckets?.isEmpty ?? true)
         if hasCreditPool { return true }
         return planFamily.map { $0.value == 2 } ?? false
     }
@@ -480,6 +484,11 @@ nonisolated enum StepFunUsageFetcher {
                 throw StepFunUsageError.parseFailed("Missing usage rate or reset time fields")
             }
         }
+        let creditLeftRate = decoded.planCreditRateLimit?.totalCreditLeftRate
+            ?? decoded.subscriptionCreditLeftRate?.value
+        if decoded.isCreditPlan, decoded.hasCreditPool, creditLeftRate == nil {
+            throw StepFunUsageError.parseFailed("Unreadable credit rate")
+        }
         let creditResetTime = (decoded.planCreditRateLimit?.subscriptionCreditResetTime
             ?? decoded.subscriptionCreditResetTime).flatMap {
             $0.value > 0 ? Date(timeIntervalSince1970: TimeInterval($0.value)) : nil
@@ -491,8 +500,7 @@ nonisolated enum StepFunUsageFetcher {
             weeklyUsageResetTime: Date(timeIntervalSince1970: TimeInterval(weeklyReset)),
             planName: nil,
             updatedAt: now,
-            creditLeftRate: decoded.planCreditRateLimit?.totalCreditLeftRate
-                ?? decoded.subscriptionCreditLeftRate?.value,
+            creditLeftRate: creditLeftRate,
             creditResetTime: creditResetTime,
             isCreditPlan: decoded.isCreditPlan
         )
