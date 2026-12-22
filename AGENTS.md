@@ -14,7 +14,7 @@ CodeEdge 是使用 SwiftUI 与 AppKit 构建的原生 macOS 应用，用悬浮�
 - 应用入口：`CodeEdge/CodeEdgeApp.swift`
 - 窗口与悬浮面板：`CodeEdge/AppDelegate.swift`
 - 参考仓库：
-  - 本机 `/Users/seaony/code/CodexBar`，上游为 [steipete/CodexBar](https://github.com/steipete/CodexBar)。Provider 数据逻辑以它为准；最近一次同步对应 CodexBar 0.87.0 之后的 main（1a9a8cba8，2026-12-14）。有意未同步：Google AI Ultra（经第三方 Hermes Agent 转述额度）、Mistral 订阅页 `/subscription` 预算（578076a1c）。
+  - 本机 `/Users/seaony/code/CodexBar`，上游为 [steipete/CodexBar](https://github.com/steipete/CodexBar)。Provider 数据逻辑以它为准；最近一次同步对应 CodexBar 0.87.0 之后的 main（0acf99c26，2026-12-22）。有意未同步：Google AI Ultra（经第三方 Hermes Agent 转述额度）、Mistral 订阅页 `/subscription` 预算（578076a1c）。
   - [vinzdg/codenotch](https://github.com/vinzdg/codenotch)（MIT，本机未克隆）：同样把 Claude Code、Cursor、Codex、Antigravity 的额度固定在屏幕边缘，可参考其界面与交互。
 
 ## 代码位置
