@@ -46,6 +46,35 @@ struct LocalDailyUsageScannerTests {
     }
 
     @Test
+    func timestampSpellingsLandOnTheSameDaysAsTheSystemParser() async throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let now = try #require(ISO8601DateFormatter().date(from: "2028-03-01T12:00:00Z"))
+        // 覆盖闰日、换月，以及毫秒、微秒和时区偏移写法。
+        let plain = ["2028-02-05T00:00:00Z", "2028-02-28T23:59:59Z", "2028-02-29T07:59:59Z", "2028-03-01T00:00:01Z"]
+        let spellings = plain + [
+            "2028-02-10T15:59:59.999Z", "2028-02-11T16:00:00.001Z", "2028-02-15T08:00:00.123456Z", "2028-02-20T08:00:00+08:00",
+        ]
+        let rows = spellings.enumerated().map { index, timestamp in
+            var entry = claudeEntry(model: "claude-sonnet-4-6", input: 100, output: 10, now: now)
+            entry["timestamp"] = timestamp
+            entry["requestId"] = "request-\(index)"
+            return entry
+        }
+        let file = home.appending(path: ".claude/projects/sample/usage.jsonl")
+        try writeLines(rows, to: file)
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
+
+        let usage = await scan(LocalDailyUsageScanner(cacheDirectory: home.appending(path: "cache")), provider: "claude", home: home, now: now)
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions.insert(.withFractionalSeconds)
+        let expected = Set(spellings.compactMap { fractional.date(from: $0) ?? ISO8601DateFormatter().date(from: $0) }
+            .map(Calendar.current.startOfDay))
+        #expect(Set(usage?.last30DaysDaily.map(\.date) ?? []) == expected)
+        #expect(usage?.last30Days?.tokens == Int64(110 * spellings.count))
+    }
+
+    @Test
     func independentSessionsWithEqualTokenVectorsBothCount() async throws {
         let home = try temporaryHome()
         defer { try? FileManager.default.removeItem(at: home) }

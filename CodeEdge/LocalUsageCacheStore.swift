@@ -47,30 +47,37 @@ nonisolated final class LocalUsageCacheStore {
     }
 
     func records(provider: String) -> [Record] {
+        var records: [Record] = []
+        forEachRecord(provider: provider) { records.append($0) }
+        return records
+    }
+
+    /// 逐条交出，不把上百 MB 的缓存内容同时放进内存。
+    func forEachRecord(provider: String, _ body: (Record) -> Void) {
         let sql = """
         SELECT path, file_id, modification_ns, size, payload
         FROM file_cache
         WHERE provider = ?
         """
-        guard let statement = prepare(sql) else { return [] }
+        guard let statement = prepare(sql) else { return }
         defer { sqlite3_finalize(statement) }
         bind(provider, at: 1, to: statement)
 
-        var records: [Record] = []
         while sqlite3_step(statement) == SQLITE_ROW {
-            guard let path = text(statement, at: 0),
-                  let fileID = text(statement, at: 1),
-                  let payload = data(statement, at: 4)
-            else { continue }
-            records.append(Record(
-                path: path,
-                fileID: fileID,
-                modificationNanoseconds: sqlite3_column_int64(statement, 2),
-                size: UInt64(max(0, sqlite3_column_int64(statement, 3))),
-                payload: payload
-            ))
+            autoreleasepool {
+                guard let path = text(statement, at: 0),
+                      let fileID = text(statement, at: 1),
+                      let payload = data(statement, at: 4)
+                else { return }
+                body(Record(
+                    path: path,
+                    fileID: fileID,
+                    modificationNanoseconds: sqlite3_column_int64(statement, 2),
+                    size: UInt64(max(0, sqlite3_column_int64(statement, 3))),
+                    payload: payload
+                ))
+            }
         }
-        return records
     }
 
     func commit(provider: String, records: [Record], deletingPaths: Set<String>) {

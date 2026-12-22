@@ -844,7 +844,6 @@ private struct ProviderRailItem: View {
                             height: isOverview ? UsageRailLayout.providerRingDiameter : UsageRailLayout.scaled(32)
                         )
                         .foregroundStyle(tint)
-                        .symbolEffect(.pulse, isActive: usage.state == .loading)
                         .opacity(isOverview && usage.state == .loading ? 0.5 : 1)
                 }
             }

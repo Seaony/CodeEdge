@@ -12,6 +12,12 @@ actor LocalDailyUsageScanner {
         case unpriced
     }
 
+    private struct RateKey: Hashable {
+        enum Era { case preFamilyReduction, preSolPromotion, historical, current }
+        let era: Era
+        let model: String
+    }
+
     private struct Tokens: Codable, Equatable, Hashable {
         var input = 0
         var cacheRead = 0
@@ -144,10 +150,12 @@ actor LocalDailyUsageScanner {
     }
 
     private struct LogFile {
-        let url: URL
+        let path: String
         let size: UInt64
         let modificationNanoseconds: Int64
         let fileID: String
+
+        var url: URL { URL(fileURLWithPath: path, isDirectory: false) }
     }
 
     private struct LogTokenUsage: Decodable {
@@ -321,6 +329,21 @@ actor LocalDailyUsageScanner {
             let id: String?
             let model: String?
             let usage: Usage?
+            let hasNullStopReason: Bool
+
+            enum CodingKeys: String, CodingKey {
+                case id, model, usage
+                case stopReason = "stop_reason"
+            }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                id = try container.decodeIfPresent(String.self, forKey: .id)
+                model = try container.decodeIfPresent(String.self, forKey: .model)
+                usage = try container.decodeIfPresent(Usage.self, forKey: .usage)
+                // 缺字段和明确写 null 含义不同，只认后者。
+                hasNullStopReason = try container.contains(.stopReason) && container.decodeNil(forKey: .stopReason)
+            }
         }
 
         struct Usage: Decodable {
@@ -386,6 +409,8 @@ actor LocalDailyUsageScanner {
         let last30DaysStart: Date
         let currentWeekStart: Date
         let end: Date
+        // 窗口内每天的零点。逐条样本调日历太慢，算好后二分查找。
+        let dayStarts: [Date]
         var today = PeriodAccumulator()
         var last30Days = PeriodAccumulator()
         var currentWeek = PeriodAccumulator()
@@ -402,7 +427,7 @@ actor LocalDailyUsageScanner {
             }
             if timestamp >= last30DaysStart {
                 last30Days.add(tokens: tokens, valueUSD: valueUSD)
-                let day = Calendar.current.startOfDay(for: timestamp)
+                let day = dayStart(for: timestamp)
                 last30DaysDaily[day, default: PeriodAccumulator()].add(
                     tokens: tokens,
                     valueUSD: valueUSD
@@ -421,6 +446,15 @@ actor LocalDailyUsageScanner {
             if timestamp >= currentWeekStart {
                 currentWeek.add(tokens: tokens, valueUSD: valueUSD)
             }
+        }
+
+        private func dayStart(for timestamp: Date) -> Date {
+            var low = 0, high = dayStarts.count
+            while high - low > 1 {
+                let middle = (low + high) / 2
+                if dayStarts[middle] <= timestamp { low = middle } else { high = middle }
+            }
+            return dayStarts[low]
         }
 
         var summary: LocalTokenUsageSummary? {
@@ -803,7 +837,10 @@ actor LocalDailyUsageScanner {
             todayStart: todayStart,
             last30DaysStart: last30DaysStart,
             currentWeekStart: currentWeekStart,
-            end: end
+            end: end,
+            dayStarts: (0..<30).compactMap {
+                calendar.date(byAdding: .day, value: $0, to: last30DaysStart).map(calendar.startOfDay)
+            }
         )
         switch providerID.rawValue {
         case "codex":
@@ -891,11 +928,13 @@ actor LocalDailyUsageScanner {
             below: Self.codexSessionRoots(homeDirectory: homeDirectory)
         )
         // Codex 会把旧会话压缩成 .jsonl.zst 并删掉原文件，已算过的用量要保留，不读压缩内容。
-        let currentPaths = Set(files.map { $0.url.path })
-            .union(codexFileStates.keys.filter { Self.isArchivedCodexRollout($0) || isRetained($0) })
+        let filePaths = Set(files.map(\.path))
+        let currentPaths = filePaths.union(codexFileStates.keys.filter {
+            !filePaths.contains($0) && (Self.isArchivedCodexRollout($0) || isRetained($0))
+        })
         let deletedPaths = Set(codexFileStates.keys).subtracting(currentPaths)
         var changedPaths: Set<String> = []
-        for file in files where codexFileStates[file.url.path] == nil {
+        for file in files where codexFileStates[file.path] == nil {
             guard let renamedPath = deletedPaths.first(where: { path in
                 guard let state = codexFileStates[path] else { return false }
                 return state.fileID == file.fileID
@@ -906,12 +945,11 @@ actor LocalDailyUsageScanner {
                         endingAt: state.resumeState.offset
                     ) == state.resumeFingerprint
             }), let state = codexFileStates[renamedPath] else { continue }
-            codexFileStates[file.url.path] = state
-            changedPaths.insert(file.url.path)
+            codexFileStates[file.path] = state
+            changedPaths.insert(file.path)
         }
         codexFileStates = codexFileStates.filter { currentPaths.contains($0.key) }
         // 保留下来但本轮不读的会话也要按窗口裁剪，否则和 fork 子会话的前缀对不齐会重复计数。
-        let filePaths = Set(files.map { $0.url.path })
         for (path, var state) in codexFileStates where !filePaths.contains(path) {
             let previousSampleCount = state.samples.count
             state.samples.removeAll {
@@ -924,7 +962,7 @@ actor LocalDailyUsageScanner {
         }
 
         for file in files {
-            let path = file.url.path
+            let path = file.path
             var state = codexFileStates[path] ?? CodexFileState()
             // 归档期间保留的旧版本结果，原文件恢复后要按当前版本重算。
             if state.parserVersion != CodexFileState.currentParserVersion {
@@ -968,7 +1006,7 @@ actor LocalDailyUsageScanner {
                     #""usage""#,
                 ],
                 as: CodexLogLine.self
-            ) { line in
+            ) { line, _ in
                 if line.type == "session_meta", let payload = line.payload {
                     let sessionID = payload.id ?? payload.sessionID ?? payload.sessionId
                     if state.hasSessionMetadata {
@@ -1052,7 +1090,7 @@ actor LocalDailyUsageScanner {
                 }
             }
             state.resumeState = readResult.resumeState
-            let latest = Self.fileMetadata(for: file.url) ?? file
+            let latest = Self.fileMetadata(at: file.path) ?? file
             state.size = readResult.observedFileSize
             state.modificationNanoseconds = latest.modificationNanoseconds
             state.fileID = latest.fileID
@@ -1072,23 +1110,30 @@ actor LocalDailyUsageScanner {
         )
         let sessions = Self.canonicalCodexSessions(codexFileStates)
         let droppedPrefixes = Self.replayedCodexPrefixes(sessions)
-        var rateCache: [String: RateResolution] = [:]
+        var rateCache: [RateKey: RateResolution] = [:]
+        var acceptedModels: [String?: Bool] = [:]
+        func accepts(_ model: String?) -> Bool {
+            if let known = acceptedModels[model] { return known }
+            let accepted = modelFilter(model)
+            acceptedModels[model] = accepted
+            return accepted
+        }
         for (path, state) in sessions {
             let droppedCount = droppedPrefixes[path] ?? 0
             for sample in state.samples.dropFirst(droppedCount) {
                 let priorityTurn = sample.turnID.flatMap { priorityTurns[$0] }
                 let pricedModel = Self.codexPricedModel(sample: sample, priorityTurn: priorityTurn)
-                guard modelFilter(pricedModel ?? sample.model) else { continue }
+                guard accepts(pricedModel ?? sample.model) else { continue }
                 let rates = pricedModel.flatMap { model -> ModelTokenRates? in
-                    let era: String
+                    let era: RateKey.Era
                     if sample.timestamp < Self.codexGPT56PricingCutoff {
-                        era = "pre-family-reduction"
+                        era = .preFamilyReduction
                     } else if sample.timestamp < Self.codexGPT56SolPromotionCutoff {
-                        era = "pre-sol-promotion"
+                        era = .preSolPromotion
                     } else {
-                        era = "current"
+                        era = .current
                     }
-                    let key = "\(era):\(model)"
+                    let key = RateKey(era: era, model: model)
                     if let cached = rateCache[key] {
                         if case let .priced(rates) = cached { return rates }
                         return nil
@@ -1228,18 +1273,22 @@ actor LocalDailyUsageScanner {
             below: Self.claudeProjectRoots(homeDirectory: homeDirectory)
         )
         var fileStates = cacheProvider.hasPrefix("vertexai-") ? vertexFileStates : claudeFileStates
-        let currentPaths = Set(files.map { $0.url.path }).union(fileStates.keys.filter(isRetained))
+        let currentPaths = Set(files.map(\.path)).union(fileStates.keys.filter(isRetained))
         let deletedPaths = Set(fileStates.keys).subtracting(currentPaths)
         fileStates = fileStates.filter { currentPaths.contains($0.key) }
         var changedPaths: Set<String> = []
 
         for file in files {
-            let path = file.url.path
+            let path = file.path
             var state = fileStates[path] ?? ClaudeFileState()
             let previousKeyedCount = state.keyedSamples.count
             let previousUnkeyedCount = state.unkeyedSamples.count
-            state.keyedSamples = state.keyedSamples.filter {
-                $0.value.timestamp >= periods.last30DaysStart && $0.value.timestamp < periods.end
+            if state.keyedSamples.values.contains(where: {
+                $0.timestamp < periods.last30DaysStart || $0.timestamp >= periods.end
+            }) {
+                state.keyedSamples = state.keyedSamples.filter {
+                    $0.value.timestamp >= periods.last30DaysStart && $0.value.timestamp < periods.end
+                }
             }
             state.unkeyedSamples.removeAll {
                 $0.timestamp < periods.last30DaysStart || $0.timestamp >= periods.end
@@ -1266,21 +1315,12 @@ actor LocalDailyUsageScanner {
             }
 
             let resumeState = state.resumeState
-            // 谓词在解码同一行之前同步调用，借它记下这一行是不是 Vertex。
-            var isVertexLine = false
-            var hasNullStopReason = false
             let readResult = Self.readJSONLines(
                 from: file.url,
                 resumeState: resumeState,
                 matchingAny: [#""type":"assistant""#],
-                accepting: { value in
-                    isVertexLine = VertexAILogClassifier.isVertexUsageEntry(value)
-                    let message = (value as? [String: Any])?["message"] as? [String: Any]
-                    hasNullStopReason = message?["stop_reason"] is NSNull
-                    return true
-                },
                 as: ClaudeLogLine.self
-            ) { line in
+            ) { line, data in
                 guard line.type == "assistant",
                       let timestamp = date(line.timestamp),
                       timestamp >= periods.last30DaysStart,
@@ -1298,6 +1338,7 @@ actor LocalDailyUsageScanner {
                 )
                 guard tokens.claudeTotal > 0 else { return }
 
+                let isVertexLine = Self.isVertexLine(data, model: model)
                 let sample = ClaudeSample(
                     timestamp: timestamp,
                     model: model,
@@ -1309,7 +1350,7 @@ actor LocalDailyUsageScanner {
                     isSidechain: line.isSidechain ?? false,
                     isVertex: isVertexLine,
                     // 代理可能在 message_start 放不含缓存的本地估算值，所以缺 stop_reason 本身不算未完成。
-                    isIncomplete: hasNullStopReason && tokens.input > 0 && tokens.output == 0
+                    isIncomplete: message.hasNullStopReason && tokens.input > 0 && tokens.output == 0
                         && usage.cacheReadInputTokens == nil && usage.cacheCreationInputTokens == nil
                 )
                 if let key = line.dedupeKey(isVertex: isVertexLine) {
@@ -1320,7 +1361,7 @@ actor LocalDailyUsageScanner {
                 }
             }
             state.resumeState = readResult.resumeState
-            let latest = Self.fileMetadata(for: file.url) ?? file
+            let latest = Self.fileMetadata(at: file.path) ?? file
             state.size = readResult.observedFileSize
             state.modificationNanoseconds = latest.modificationNanoseconds
             state.fileID = latest.fileID
@@ -1344,6 +1385,7 @@ actor LocalDailyUsageScanner {
         )
 
         var keyedSamples: [String: (path: String, sample: ClaudeSample)] = [:]
+        keyedSamples.reserveCapacity(fileStates.values.reduce(0) { $0 + $1.keyedSamples.count })
         var unkeyedSamples: [ClaudeSample] = []
         for path in fileStates.keys.sorted() {
             guard let state = fileStates[path] else { continue }
@@ -1368,11 +1410,20 @@ actor LocalDailyUsageScanner {
             }
         }
         guard !samples.isEmpty else { return }
-        var rateCache: [String: RateResolution] = [:]
+        var rateCache: [RateKey: RateResolution] = [:]
+        var acceptedModels: [String?: Bool] = [:]
+        func accepts(_ model: String?) -> Bool {
+            if let known = acceptedModels[model] { return known }
+            let accepted = modelFilter(model)
+            acceptedModels[model] = accepted
+            return accepted
+        }
         for sample in samples {
-            guard modelFilter(sample.model) else { continue }
-            let era = sample.timestamp < Self.claudeFullContextPricingCutoff ? "historical" : "current"
-            let key = "\(era):\(sample.model)"
+            guard accepts(sample.model) else { continue }
+            let key = RateKey(
+                era: sample.timestamp < Self.claudeFullContextPricingCutoff ? .historical : .current,
+                model: sample.model
+            )
             let rates: ModelTokenRates?
             if let cached = rateCache[key] {
                 if case let .priced(value) = cached {
@@ -1414,12 +1465,12 @@ actor LocalDailyUsageScanner {
                 continue
             }
             for file in files {
-                filesByPath[file.url.standardizedFileURL.path] = file
+                filesByPath[file.path] = file
             }
         }
         // 读不了的目录本轮不动，其下已有的统计原样保留。
         let isRetained = { (path: String) in unreadableRoots.contains { path.hasPrefix($0) } }
-        return (filesByPath.values.sorted { $0.url.path < $1.url.path }, isRetained)
+        return (filesByPath.values.sorted { $0.path < $1.path }, isRetained)
     }
 
     private static func isArchivedCodexRollout(_ path: String) -> Bool {
@@ -1593,7 +1644,7 @@ actor LocalDailyUsageScanner {
 
     private static func filesModified(since start: Date, below root: URL) -> [LogFile]? {
         if root.pathExtension.lowercased() == "jsonl" {
-            guard let file = fileMetadata(for: root),
+            guard let file = fileMetadata(at: root.path),
                   TimeInterval(file.modificationNanoseconds) / 1_000_000_000 >= start.timeIntervalSince1970
             else { return [] }
             return [file]
@@ -1602,28 +1653,47 @@ actor LocalDailyUsageScanner {
         var status = stat()
         guard root.path.withCString({ fstatat(AT_FDCWD, $0, &status, 0) }) == 0 else { return errno == ENOENT || errno == ENOTDIR ? [] : nil }
         guard access(root.path, R_OK | X_OK) == 0 else { return nil }
-        var unreadable = false
         // 入口目录本身是符号链接时系统不会进去遍历，先解析成真实目录；子目录里的链接仍然不跟随。
-        guard let enumerator = FileManager.default.enumerator(
-            at: root.resolvingSymlinksInPath(),
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles, .skipsPackageDescendants],
-            errorHandler: { _, error in
-                let missing = isMissingFileError(error)
-                if !missing { unreadable = true }
-                return missing
+        // 归档会话动辄上万个文件，FileManager 的枚举器逐个生成 URL 太慢，直接用 fts。
+        guard let rootPath = strdup(root.resolvingSymlinksInPath().path) else { return nil }
+        defer { free(rootPath) }
+        var arguments: [UnsafeMutablePointer<CChar>?] = [rootPath, nil]
+        guard let tree = fts_open(&arguments, FTS_PHYSICAL | FTS_NOCHDIR, nil) else { return nil }
+        defer { fts_close(tree) }
+        let startNanoseconds = Int64(start.timeIntervalSince1970 * 1_000_000_000)
+        var files: [LogFile] = []
+        while let entry = fts_read(tree) {
+            let item = entry.pointee
+            let isChild = item.fts_level > 0
+            guard let path = item.fts_path else { continue }
+            let nameStart = path + Int(item.fts_pathlen) - Int(item.fts_namelen)
+            switch Int32(item.fts_info) {
+            case FTS_D where isChild:
+                let isHidden = nameStart.pointee == CChar(bitPattern: UInt8(ascii: "."))
+                    || item.fts_statp.pointee.st_flags & UInt32(UF_HIDDEN) != 0
+                if isHidden || (strchr(nameStart, Int32(UInt8(ascii: "."))) != nil && isPackage(String(cString: path))) {
+                    fts_set(tree, entry, FTS_SKIP)
+                }
+            case FTS_DNR, FTS_ERR, FTS_NS:
+                if item.fts_errno != ENOENT { return nil }
+            case FTS_F, FTS_SL:
+                guard item.fts_namelen > 6, strcasecmp(nameStart + Int(item.fts_namelen) - 6, ".jsonl") == 0,
+                      nameStart.pointee != CChar(bitPattern: UInt8(ascii: ".")),
+                      item.fts_statp.pointee.st_flags & UInt32(UF_HIDDEN) == 0,
+                      let file = fileMetadata(at: String(cString: path)),
+                      file.modificationNanoseconds >= startNanoseconds
+                else { continue }
+                files.append(file)
+            default:
+                continue
             }
-        ) else { return nil }
-
-        let files = enumerator.compactMap { element -> LogFile? in
-            guard let url = element as? URL,
-                  url.pathExtension.lowercased() == "jsonl",
-                  let file = fileMetadata(for: url),
-                  TimeInterval(file.modificationNanoseconds) / 1_000_000_000 >= start.timeIntervalSince1970
-            else { return nil }
-            return file
         }
-        return unreadable ? nil : files
+        // fts_read 读到结尾和中途出错都返回空，靠 errno 区分。
+        return errno == 0 ? files : nil
+    }
+
+    private static func isPackage(_ path: String) -> Bool {
+        (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isPackageKey]).isPackage) == true
     }
 
     // 目录本身没权限时解析不了，从最近一个能解析的上级目录拼出真实路径。
@@ -1652,9 +1722,8 @@ actor LocalDailyUsageScanner {
         from url: URL,
         resumeState initialState: JSONLResumeState,
         matchingAny patterns: [String],
-        accepting predicate: ((Any) -> Bool)? = nil,
         as type: Value.Type,
-        handle: (Value) -> Void
+        handle: (Value, Data) -> Void
     ) -> JSONLReadResult {
         guard let file = try? FileHandle(forReadingFrom: url) else {
             return JSONLReadResult(
@@ -1672,18 +1741,21 @@ actor LocalDailyUsageScanner {
             )
         }
 
-        let bytePatterns = patterns.map { Data($0.utf8) }
         let decoder = JSONDecoder()
 
-        func process(_ line: Data.SubSequence) {
-            guard bytePatterns.contains(where: { line.range(of: $0) != nil }) else { return }
-            if let predicate {
-                guard let raw = try? JSONSerialization.jsonObject(with: Data(line)),
-                      predicate(raw)
-                else { return }
+        func isRelevant(_ line: Data) -> Bool { containsAny(patterns, in: line) }
+
+        func newlineIndex(in data: Data) -> Data.Index? {
+            data.withUnsafeBytes { bytes in
+                guard let start = bytes.baseAddress, let found = memchr(start, 0x0A, bytes.count) else { return nil }
+                return data.startIndex + (UnsafeRawPointer(found) - start)
             }
+        }
+
+        func process(_ line: Data) {
+            guard isRelevant(line) else { return }
             guard let value = try? decoder.decode(type, from: line) else { return }
-            handle(value)
+            handle(value, line)
         }
 
         var state = initialState
@@ -1692,12 +1764,12 @@ actor LocalDailyUsageScanner {
         // 大 tool 输入和 usage 在同一行，上限过小会整行丢弃而漏算 token
         let maximumLineBytes = 16 * 1024 * 1024
         while autoreleasepool(invoking: { () -> Bool in
-            guard var chunk = try? file.read(upToCount: 64 * 1024), !chunk.isEmpty else {
+            guard var chunk = try? file.read(upToCount: 256 * 1024), !chunk.isEmpty else {
                 return false
             }
             observedFileSize += UInt64(chunk.count)
             if state.discardingOversizedLine {
-                guard let newline = chunk.firstIndex(of: 0x0A) else {
+                guard let newline = newlineIndex(in: chunk) else {
                     state.offset += UInt64(chunk.count)
                     return true
                 }
@@ -1709,7 +1781,7 @@ actor LocalDailyUsageScanner {
             pending.append(chunk)
             var lineStart = pending.startIndex
             while lineStart < pending.endIndex,
-                  let newline = pending[lineStart...].firstIndex(of: 0x0A) {
+                  let newline = newlineIndex(in: pending[lineStart...]) {
                 let line = pending[lineStart..<newline]
                 if line.count <= maximumLineBytes {
                     process(line)
@@ -1729,15 +1801,11 @@ actor LocalDailyUsageScanner {
             return true
         }) {}
         if !state.discardingOversizedLine, !pending.isEmpty {
-            let isRelevant = bytePatterns.contains(where: { pending.range(of: $0) != nil })
+            let isRelevant = isRelevant(pending)
             let isComplete = autoreleasepool {
                 if isRelevant {
-                    if let predicate {
-                        guard let raw = try? JSONSerialization.jsonObject(with: pending) else { return false }
-                        guard predicate(raw) else { return true }
-                    }
                     guard let value = try? decoder.decode(type, from: pending) else { return false }
-                    handle(value)
+                    handle(value, pending)
                     return true
                 }
                 return (try? JSONSerialization.jsonObject(with: pending)) != nil
@@ -1750,15 +1818,30 @@ actor LocalDailyUsageScanner {
         )
     }
 
-    private static func fileMetadata(for url: URL) -> LogFile? {
+    private static func containsAny(_ patterns: [String], in data: Data) -> Bool {
+        data.withUnsafeBytes { bytes in
+            patterns.contains { memmem(bytes.baseAddress, bytes.count, $0, $0.utf8.count) != nil }
+        }
+    }
+
+    // 逐字段判断要把整行重新解析一遍，绝大多数行里根本没有这些标记，先按字节排除。
+    private static func isVertexLine(_ data: Data, model: String) -> Bool {
+        if model.hasPrefix("claude-"), model.contains("@") { return true }
+        guard containsAny(["_vrtx_", "vertex", "Vertex", "VERTEX", "gcp", "Gcp", "GCP"], in: data),
+              let value = try? JSONSerialization.jsonObject(with: data)
+        else { return false }
+        return VertexAILogClassifier.isVertexUsageEntry(value)
+    }
+
+    private static func fileMetadata(at path: String) -> LogFile? {
         var status = stat()
-        guard url.path.withCString({ fstatat(AT_FDCWD, $0, &status, 0) }) == 0,
+        guard path.withCString({ fstatat(AT_FDCWD, $0, &status, 0) }) == 0,
               status.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
         else { return nil }
         let modificationNanoseconds = Int64(status.st_mtimespec.tv_sec) * 1_000_000_000
             + Int64(status.st_mtimespec.tv_nsec)
         return LogFile(
-            url: url,
+            path: path,
             size: UInt64(max(0, status.st_size)),
             modificationNanoseconds: modificationNanoseconds,
             fileID: "\(status.st_dev):\(status.st_ino)"
@@ -1802,7 +1885,7 @@ actor LocalDailyUsageScanner {
         else { return }
 
         var invalidPaths: Set<String> = []
-        for record in cacheStore.records(provider: provider) {
+        cacheStore.forEachRecord(provider: provider) { record in
             switch provider {
             case "codex":
                 guard var state = try? cacheDecoder.decode(CodexFileState.self, from: record.payload),
@@ -1810,7 +1893,7 @@ actor LocalDailyUsageScanner {
                         || Self.isArchivedCodexRollout(record.path)
                 else {
                     invalidPaths.insert(record.path)
-                    continue
+                    return
                 }
                 state.fileID = record.fileID
                 state.modificationNanoseconds = record.modificationNanoseconds
@@ -1821,7 +1904,7 @@ actor LocalDailyUsageScanner {
                       state.parserVersion == ClaudeFileState.currentParserVersion
                 else {
                     invalidPaths.insert(record.path)
-                    continue
+                    return
                 }
                 state.fileID = record.fileID
                 state.modificationNanoseconds = record.modificationNanoseconds
@@ -1832,7 +1915,7 @@ actor LocalDailyUsageScanner {
                       state.parserVersion == ClaudeFileState.currentParserVersion
                 else {
                     invalidPaths.insert(record.path)
-                    continue
+                    return
                 }
                 state.fileID = record.fileID
                 state.modificationNanoseconds = record.modificationNanoseconds
@@ -1917,7 +2000,42 @@ actor LocalDailyUsageScanner {
 
     private func date(_ value: String?) -> Date? {
         guard let value else { return nil }
-        return fractionalDateFormatter.date(from: value) ?? dateFormatter.date(from: value)
+        return Self.utcDate(value) ?? fractionalDateFormatter.date(from: value) ?? dateFormatter.date(from: value)
+    }
+
+    /// 日志时间几乎都是 `2026-12-22T01:02:03.456Z`，系统解析器逐行调用太慢；其他写法返回 nil，交给系统解析。
+    private static func utcDate(_ value: String) -> Date? {
+        var value = value
+        return value.withUTF8 { bytes -> Date? in
+            let hasMilliseconds = bytes.count == 24
+            guard hasMilliseconds || bytes.count == 20, bytes[bytes.count - 1] == UInt8(ascii: "Z") else { return nil }
+            func number(_ start: Int, _ count: Int) -> Int? {
+                var result = 0
+                for index in start..<(start + count) {
+                    let digit = Int(bytes[index]) - 48
+                    guard (0...9).contains(digit) else { return nil }
+                    result = result * 10 + digit
+                }
+                return result
+            }
+            guard bytes[4] == UInt8(ascii: "-"), bytes[7] == UInt8(ascii: "-"), bytes[10] == UInt8(ascii: "T"),
+                  bytes[13] == UInt8(ascii: ":"), bytes[16] == UInt8(ascii: ":"),
+                  !hasMilliseconds || bytes[19] == UInt8(ascii: "."),
+                  let year = number(0, 4), let month = number(5, 2), let day = number(8, 2),
+                  let hour = number(11, 2), let minute = number(14, 2), let second = number(17, 2),
+                  let millisecond = hasMilliseconds ? number(20, 3) : 0,
+                  (1...12).contains(month), day >= 1, day <= [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1],
+                  hour < 24, minute < 60, second < 60
+            else { return nil }
+            // 公历日期转天数：把 3 月当作一年的开头，闰日就落在年尾。
+            let shiftedYear = month > 2 ? year : year - 1
+            let dayOfYear = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+            let days = shiftedYear * 365 + shiftedYear / 4 - shiftedYear / 100 + shiftedYear / 400 + dayOfYear
+            let epochDays = 719_468 // 1970-01-01
+            let seconds = ((days - epochDays) * 24 + hour) * 3600 + minute * 60 + second
+            // 与系统解析器同样从 1970 年算起，浮点结果才能逐位相同，缓存里的旧时间才对得上。
+            return Date(timeIntervalSince1970: Double(seconds * 1000 + millisecond) / 1000)
+        }
     }
 
     private static func isAtLeast(_ lhs: Tokens, _ rhs: Tokens) -> Bool {
@@ -2482,7 +2600,7 @@ actor LocalDailyUsageScanner {
                 continue
             }
             for file in rootFiles {
-                let path = file.url.path
+                let path = file.path
                 if let cached = piFileCache[path],
                    cached.size == file.size,
                    cached.modified == file.modificationNanoseconds {
@@ -2576,11 +2694,12 @@ actor LocalDailyUsageScanner {
             }
         }
         antigravityFileCache = antigravityFileCache.filter { livePaths.contains($0.key) }
+        var rateCache: [RateKey: RateResolution] = [:]
         for entry in AntigravityLocalUsageReader.deduplicated(allEntries) {
             periods.add(
                 timestamp: entry.timestamp,
                 tokens: entry.totalTokens,
-                valueUSD: Self.antigravityCost(entry, catalog: pricingCatalog),
+                valueUSD: Self.antigravityCost(entry, catalog: pricingCatalog, rateCache: &rateCache),
                 model: entry.model,
                 counts: Tokens(
                     input: entry.inputTokens,
@@ -2595,7 +2714,8 @@ actor LocalDailyUsageScanner {
 
     private static func antigravityCost(
         _ entry: AntigravityLocalUsageEntry,
-        catalog: ModelPricingCatalog?
+        catalog: ModelPricingCatalog?,
+        rateCache: inout [RateKey: RateResolution]
     ) -> Double? {
         if entry.totalTokens == 0, entry.model == "unknown" { return 0 }
         let sample = ClaudeSample(
@@ -2610,18 +2730,26 @@ actor LocalDailyUsageScanner {
             cacheWrite1h: 0,
             isSidechain: false
         )
-        if let rates = claudeRates(for: entry.model, at: entry.timestamp, catalog: catalog) {
-            return claudeCost(sample: sample, rates: rates)
+        let key = RateKey(
+            era: entry.timestamp < claudeFullContextPricingCutoff ? .historical : .current, model: entry.model
+        )
+        let resolution = rateCache[key]
+            ?? antigravityRates(for: entry.model, at: entry.timestamp, catalog: catalog).map { .priced($0) }
+            ?? .unpriced
+        rateCache[key] = resolution
+        guard case let .priced(rates) = resolution else { return nil }
+        return claudeCost(sample: sample, rates: rates)
+    }
+
+    private static func antigravityRates(
+        for model: String, at timestamp: Date, catalog: ModelPricingCatalog?
+    ) -> ModelTokenRates? {
+        if let rates = claudeRates(for: model, at: timestamp, catalog: catalog) { return rates }
+        if let base = AntigravityLocalUsageReader.pricingBaseModelID(for: model),
+           let rates = claudeRates(for: base, at: timestamp, catalog: catalog) { return rates }
+        return AntigravityLocalUsageReader.explicitCatalogEntries[model.lowercased()].flatMap {
+            catalog?.rates(providerID: $0.providerID, modelID: $0.modelID)
         }
-        if let base = AntigravityLocalUsageReader.pricingBaseModelID(for: entry.model),
-           let rates = claudeRates(for: base, at: entry.timestamp, catalog: catalog) {
-            return claudeCost(sample: sample, rates: rates)
-        }
-        if let explicit = AntigravityLocalUsageReader.explicitCatalogEntries[entry.model.lowercased()],
-           let rates = catalog?.rates(providerID: explicit.providerID, modelID: explicit.modelID) {
-            return claudeCost(sample: sample, rates: rates)
-        }
-        return nil
     }
 
     private static func deepSeekHarnessCost(
@@ -2704,8 +2832,12 @@ actor LocalDailyUsageScanner {
         if normalized == "gpt-reserve" { return "gpt-5.6-luna" }
         if normalized == "gpt-daybreak-blue-latest" { return "gpt-5.6-sol" }
         if normalized == "gpt-daybreak-red-latest" { return "gpt-5.6-cyber" }
-        if let dated = normalized.range(of: #"-\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) {
-            let base = String(normalized[..<dated.lowerBound])
+        // 每条样本都会走到这里，日期后缀（-YYYY-MM-DD）手工比对，不用正则。
+        let suffix = normalized.utf8.suffix(11)
+        if suffix.count == 11, zip(suffix, "-0000-00-00".utf8).allSatisfy({ byte, pattern in
+            pattern == UInt8(ascii: "0") ? (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) : byte == pattern
+        }) {
+            let base = String(normalized.dropLast(11))
             if codexBundledRates(for: base) != nil { return base }
         }
         return normalized
