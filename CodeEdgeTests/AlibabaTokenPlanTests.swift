@@ -4,6 +4,27 @@ import Testing
 
 struct AlibabaTokenPlanTests {
     @Test
+    func browserLoginCountsOnlyForTheSelectedRegion() {
+        func cookies(domain: String, expires: Date = .distantFuture) -> [HTTPCookie] {
+            ["login_aliyunid_ticket", "login_aliyunid_pk"].compactMap {
+                HTTPCookie(properties: [
+                    .name: $0, .value: "value", .domain: domain, .path: "/", .secure: "TRUE", .expires: expires,
+                ])
+            }
+        }
+        let china = cookies(domain: ".aliyun.com")
+        #expect(AlibabaTokenPlanFetcher.authenticatedHeaders(china, region: .chinaMainland) != nil)
+        #expect(AlibabaTokenPlanFetcher.authenticatedHeaders(china, region: .chinaMainlandPersonal) != nil)
+        // 国际站只剩普通 Cookie 时，大陆站的登录票据不能让它看起来已登录。
+        let mixed = china + [HTTPCookie(properties: [
+            .name: "cna", .value: "x", .domain: ".alibabacloud.com", .path: "/",
+        ])].compactMap { $0 }
+        #expect(AlibabaTokenPlanFetcher.authenticatedHeaders(mixed, region: .international) == nil)
+        let expired = cookies(domain: ".aliyun.com", expires: Date(timeIntervalSinceNow: -60))
+        #expect(AlibabaTokenPlanFetcher.authenticatedHeaders(expired, region: .chinaMainland) == nil)
+    }
+
+    @Test
     func parsesCLIWindowsAsRatios() throws {
         let data = Data(#"{"per5HourPercentage":0.25,"per5HourResetTime":1700000000000,"per1WeekPercentage":0.6,"per1WeekResetTime":1700100000000}"#.utf8)
         let usage = try AlibabaTokenPlanFetcher.parseCLI(data: data)
@@ -216,6 +237,28 @@ struct AlibabaTokenPlanTests {
             "Success": success,
             "Data": ["Items": seats, "Total": total ?? seats.count, "PageNo": pageNo, "PageSize": 10],
         ])
+    }
+
+    @Test
+    func redirectNeverHandsOneConsoleHostTheOtherHostsCookie() throws {
+        let gateway = try #require(URL(string: "https://bailian-cs.console.aliyun.com/data/api.json"))
+        let dashboard = try #require(URL(string: "https://bailian.console.aliyun.com/"))
+        func cookie(from source: URL, to target: URL) throws -> String? {
+            var request = URLRequest(url: source)
+            request.setValue("origin=1", forHTTPHeaderField: "Cookie")
+            let response = try #require(HTTPURLResponse(url: source, statusCode: 302, httpVersion: nil, headerFields: nil))
+            var next = request
+            next.url = target
+            var routed: URLRequest?
+            AlibabaTokenPlanFetcher.redirectDelegate(for: request).urlSession(
+                URLSession.shared, task: URLSession.shared.dataTask(with: request),
+                willPerformHTTPRedirection: response, newRequest: next
+            ) { routed = $0 }
+            return try #require(routed).value(forHTTPHeaderField: "Cookie")
+        }
+        #expect(try cookie(from: gateway, to: dashboard) == nil)
+        #expect(try cookie(from: dashboard, to: gateway) == nil)
+        #expect(try cookie(from: gateway, to: gateway.appending(path: "next")) == "origin=1")
     }
 
     @Test

@@ -279,11 +279,11 @@ struct QoderUsageTests {
         return try await QoderUsageFetcher.fetch(cookieHeader: "sid=abc", session: session(), now: now)
     }
 
-    @Test
-    func standardTeamsShowsOrganizationBalanceAndRefreshDate() async throws {
+    @Test(arguments: ["teams", "enterprise"])
+    func standardOrganizationShowsBalanceAndRefreshDate(userType: String) async throws {
         let snapshot = try await Self.fetchEmpty { path in
             path == "/sash/api/v2/me/usage" ? (200, """
-            {"displayMode":"qoder","qoderUsage":{"usageType":"credits","userType":"teams","refreshAt":"2024-10-01T00:00:00Z",
+            {"displayMode":"qoder","qoderUsage":{"usageType":"credits","userType":"\(userType)","refreshAt":"2024-10-01T00:00:00Z",
              "orgResourcePackage":{"used":1200,"cap":5000,"remaining":3800,"available":true}}}
             """) : nil
         }

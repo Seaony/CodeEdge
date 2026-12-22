@@ -422,7 +422,7 @@ nonisolated enum QoderUsageFetcher {
         guard root["displayMode"] as? String == "qoder",
               let usage = root["qoderUsage"] as? [String: Any],
               usage["usageType"] == nil || usage["usageType"] as? String == "credits",
-              usage["userType"] as? String == "teams",
+              ["teams", "enterprise"].contains(usage["userType"] as? String),
               let package = usage["orgResourcePackage"] as? [String: Any],
               package["available"] as? Bool != false,
               let used = package["used"] as? Double, let total = package["cap"] as? Double,

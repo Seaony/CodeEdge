@@ -51,13 +51,7 @@ nonisolated enum QwenCloudUsageFetcher {
     private static let cookieDomains = [
         "qwencloud.com",
         "home.qwencloud.com",
-        "account.qwencloud.com",
-        "signin.qwencloud.com",
-        "www.qwencloud.com",
-        "alibabacloud.com",
-        "account.alibabacloud.com",
-        "aliyun.com",
-        "console.aliyun.com",
+        "cs-data.qwencloud.com",
     ]
     private static let authTicketCookies: Set<String> = [
         "login_aliyunid_ticket",
@@ -245,18 +239,26 @@ nonisolated enum QwenCloudUsageFetcher {
             guard let sources = try? BrowserCookieAccess.records(matching: query, in: browser, client: client) else { continue }
             for source in sources {
                 let cookies = BrowserCookieClient.makeHTTPCookies(source.records, origin: query.origin)
-                guard isAuthenticatedSession(cookies) else { continue }
-                guard let api = cookieHeader(cookies, targetURL: resolveAPIURL(api: usageAPI, environment: environment)),
-                      let dashboard = cookieHeader(cookies, targetURL: dashboardURL(environment: environment))
-                else { continue }
-                return CookieHeaders(api: api, dashboard: dashboard)
+                if let headers = authenticatedHeaders(cookies, environment: environment) { return headers }
             }
         }
         return nil
     }
 
-    static func isAuthenticatedSession(_ cookies: [HTTPCookie]) -> Bool {
-        !Set(cookies.map(\.name)).isDisjoint(with: authTicketCookies)
+    /// 登录票据必须真的会发给 Qwen Cloud 的请求主机，别的阿里系站点的登录不算。
+    static func authenticatedHeaders(
+        _ cookies: [HTTPCookie],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> CookieHeaders? {
+        let apiURL = resolveAPIURL(api: usageAPI, environment: environment)
+        let dashboardURL = dashboardURL(environment: environment)
+        guard let api = cookieHeader(cookies, targetURL: apiURL),
+              let dashboard = cookieHeader(cookies, targetURL: dashboardURL),
+              [apiURL, dashboardURL].contains(where: { url in
+                  cookieHeader(cookies.filter { authTicketCookies.contains($0.name) }, targetURL: url) != nil
+              })
+        else { return nil }
+        return CookieHeaders(api: api, dashboard: dashboard)
     }
 
     static func cookieHeader(_ cookies: [HTTPCookie], targetURL: URL, now: Date = Date()) -> String? {
@@ -466,7 +468,7 @@ nonisolated enum QwenCloudUsageFetcher {
         dashboardURL: URL,
         headers: CookieHeaders
     ) async throws -> (Data, URLResponse) {
-        let delegate = RedirectDelegate(
+        let delegate = OneConsoleRedirectDelegate(
             apiURL: apiURL,
             dashboardURL: dashboardURL,
             apiCookieHeader: headers.api,
@@ -556,7 +558,8 @@ nonisolated enum QwenCloudUsageFetcher {
         guard let http = response as? HTTPURLResponse else {
             throw QwenCloudUsageError.networkError(AppLocalization.text("响应无效", "Invalid response"))
         }
-        if http.statusCode == 401 || http.statusCode == 403 { throw QwenCloudUsageError.invalidCredentials }
+        // 会话过期时控制台会跳去登录页。
+        if [301, 302, 303, 307, 308, 401, 403].contains(http.statusCode) { throw QwenCloudUsageError.invalidCredentials }
         guard http.statusCode == 200 else { throw QwenCloudUsageError.apiError("HTTP \(http.statusCode)") }
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw teamParseError() }
         try throwIfError(root)
@@ -1054,7 +1057,8 @@ nonisolated enum QwenCloudUsageFetcher {
     }
 }
 
-private final class RedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+/// 通义与百炼控制台共用：凭据只发给用量接口和控制台自己的来源。
+final class OneConsoleRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private static let redirectStatuses: Set<Int> = [301, 302, 303, 307, 308]
     private let apiURL: URL
     private let dashboardURL: URL
@@ -1097,6 +1101,9 @@ private final class RedirectDelegate: NSObject, URLSessionTaskDelegate, @uncheck
               target.user == nil, target.password == nil else { return nil }
 
         let crossOrigin = !Self.sameOrigin(source, target)
+        let isTrusted = { (url: URL) in Self.sameOrigin(url, self.apiURL) || Self.sameOrigin(url, self.dashboardURL) }
+        // 从外部登录页跳回来时不再带上凭据。
+        if !isTrusted(source), isTrusted(target) { return nil }
         if crossOrigin {
             let method = request.httpMethod?.uppercased() ?? "GET"
             guard (method == "GET" || method == "HEAD"), request.httpBody == nil,

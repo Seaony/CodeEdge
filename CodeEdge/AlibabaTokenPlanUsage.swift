@@ -625,10 +625,30 @@ nonisolated enum AlibabaTokenPlanFetcher {
             request.setValue(csrf, forHTTPHeaderField: "x-xsrf-token")
             request.setValue(csrf, forHTTPHeaderField: "x-csrf-token")
         }
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await routedData(
+            request, session: session
+        )
         guard let http = response as? HTTPURLResponse else { throw UsageCollectionError.unreadableResponse }
         guard http.statusCode == 200 else { throw UsageCollectionError.requestFailed(http.statusCode) }
         return data
+    }
+
+    // 手动写入的 Cookie 头会跟着跳转走，跨出百炼自己的来源前要去掉。
+    private static func routedData(
+        _ request: URLRequest, session: URLSession
+    ) async throws -> (Data, URLResponse) {
+        var request = request
+        request.httpShouldHandleCookies = false
+        return try await FetchDiagnostics.data(for: request, session: session, delegate: redirectDelegate(for: request))
+    }
+
+    // Cookie 头是按请求自己的来源挑的，整条跳转链上只还给这个来源。
+    static func redirectDelegate(for request: URLRequest) -> OneConsoleRedirectDelegate {
+        let origin = request.url!
+        let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+        return OneConsoleRedirectDelegate(
+            apiURL: origin, dashboardURL: origin, apiCookieHeader: cookie, dashboardCookieHeader: cookie
+        )
     }
 
     private static func resolveSECToken(
@@ -644,7 +664,7 @@ nonisolated enum AlibabaTokenPlanFetcher {
         request.setValue("navigate", forHTTPHeaderField: "Sec-Fetch-Mode")
         request.setValue("document", forHTTPHeaderField: "Sec-Fetch-Dest")
         request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
-        if let (data, response) = try? await session.data(for: request),
+        if let (data, response) = try? await routedData(request, session: session),
            (response as? HTTPURLResponse)?.statusCode == 200,
            let html = String(data: data, encoding: .utf8), let token = extractSECToken(html) {
             return token
@@ -656,7 +676,7 @@ nonisolated enum AlibabaTokenPlanFetcher {
         infoRequest.setValue(headers.dashboard, forHTTPHeaderField: "Cookie")
         infoRequest.setValue(safariUserAgent, forHTTPHeaderField: "User-Agent")
         infoRequest.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
-        if let (data, response) = try? await session.data(for: infoRequest),
+        if let (data, response) = try? await routedData(infoRequest, session: session),
            (response as? HTTPURLResponse)?.statusCode == 200,
            let root = try? rootObject(data),
            let token = findString(keys: ["secToken", "sec_token"], in: root) { return token }
@@ -665,22 +685,32 @@ nonisolated enum AlibabaTokenPlanFetcher {
 
     private static func automaticCookieHeaders(region: Region) -> CookieHeaders? {
         let client = BrowserCookieClient()
-        let query = BrowserCookieQuery(domains: cookieDomains)
+        let hosts = [quotaURL(region: region), region.dashboard].compactMap { $0.host?.lowercased() }
+        let domains = cookieDomains.filter { domain in hosts.contains { hostMatches($0, domain: domain) } }
+        guard !domains.isEmpty else { return nil }
+        let query = BrowserCookieQuery(domains: domains)
         for browser in Browser.defaultImportOrder {
             guard let sources = try? BrowserCookieAccess.records(matching: query, in: browser, client: client) else { continue }
             for source in sources {
                 let cookies = BrowserCookieClient.makeHTTPCookies(source.records, origin: query.origin)
-                let names = Set(cookies.map(\.name))
-                guard names.contains("login_aliyunid_ticket"),
-                      names.contains("login_aliyunid_pk") || names.contains("login_current_pk")
-                        || names.contains("login_aliyunid") else { continue }
-                let apiURL = quotaURL(region: region)
-                let api = cookieHeader(cookies, url: apiURL)
-                let dashboard = cookieHeader(cookies, url: region.dashboard)
-                if let api, let dashboard { return CookieHeaders(api: api, dashboard: dashboard) }
+                if let headers = authenticatedHeaders(cookies, region: region) { return headers }
             }
         }
         return nil
+    }
+
+    /// 登录票据必须真的会发给所选区域的用量接口，另一区域的登录不算。
+    static func authenticatedHeaders(_ cookies: [HTTPCookie], region: Region) -> CookieHeaders? {
+        guard let api = cookieHeader(cookies, url: quotaURL(region: region)),
+              let dashboard = cookieHeader(cookies, url: region.dashboard),
+              cookieValue("login_aliyunid_ticket", api) != nil,
+              ["login_aliyunid_pk", "login_current_pk", "login_aliyunid"].contains(where: { cookieValue($0, api) != nil })
+        else { return nil }
+        return CookieHeaders(api: api, dashboard: dashboard)
+    }
+
+    private static func hostMatches(_ host: String, domain: String) -> Bool {
+        host == domain || host.hasSuffix(".\(domain)")
     }
 
     private static func quotaBase(region: Region) -> String {
@@ -707,9 +737,9 @@ nonisolated enum AlibabaTokenPlanFetcher {
         let path = url.path.isEmpty ? "/" : url.path
         let pairs = cookies.filter { cookie in
             let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            let domainMatches = host == domain || host.hasSuffix(".\(domain)")
             let cookiePath = cookie.path.isEmpty ? "/" : cookie.path
-            return domainMatches && path.hasPrefix(cookiePath) && (!cookie.isSecure || url.scheme == "https")
+            guard !cookie.value.isEmpty, cookie.expiresDate ?? .distantFuture > Date() else { return false }
+            return hostMatches(host, domain: domain) && path.hasPrefix(cookiePath) && (!cookie.isSecure || url.scheme == "https")
         }.map { "\($0.name)=\($0.value)" }
         return pairs.isEmpty ? nil : pairs.joined(separator: "; ")
     }

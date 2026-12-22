@@ -5,6 +5,7 @@ import Security
 
 nonisolated enum AntigravityUsageError: LocalizedError, Equatable {
     case localServiceUnavailable
+    case loginRequired
     case requestFailed(Int)
     case unreadableResponse(String)
 
@@ -14,6 +15,11 @@ nonisolated enum AntigravityUsageError: LocalizedError, Equatable {
             AppLocalization.text(
                 "未找到可用的 Antigravity 本地额度服务",
                 "No available Antigravity local quota service was found."
+            )
+        case .loginRequired:
+            AppLocalization.text(
+                "Antigravity CLI 登录已失效，请在终端运行 agy login 后刷新",
+                "Antigravity CLI is signed out. Run agy login in a terminal, then refresh."
             )
         case let .requestFailed(status):
             AppLocalization.text(
@@ -140,7 +146,7 @@ nonisolated enum AntigravityUsageFetcher {
             let rawGroupName = clean(group["displayName"] as? String)
                 ?? clean(group["display_name"] as? String)
                 ?? clean(group["name"] as? String) ?? "Quota"
-            let family = quotaFamily(rawGroupName)
+            let family = quotaFamily(rawGroupName, description: clean(group["description"] as? String))
             // 带版本号的分组（如 Gemini 4 Argon）是单独的额度，保留原名，不并成 Gemini。
             let isVersionedGemini = family.title == "Gemini" && rawGroupName.contains(where: \.isNumber)
             let groupName = isVersionedGemini ? rawGroupName : family.title ?? rawGroupName
@@ -209,7 +215,7 @@ nonisolated enum AntigravityUsageFetcher {
                 .max(by: { $0.usedFraction < $1.usedFraction }) else { return nil }
             return UsageWindow(
                 id: "antigravity-\(key)",
-                label: key == "gemini" ? "Gemini Models" : "Claude and \(otherFamilyAbbreviation) models",
+                label: key == "gemini" ? "Gemini Models" : otherCoreLabel(familyWindows),
                 usedFraction: representative.usedFraction,
                 resetsAt: representative.resetsAt,
                 detail: representative.detail,
@@ -266,8 +272,8 @@ nonisolated enum AntigravityUsageFetcher {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         now: Date = Date()
     ) async throws -> ProviderUsage {
-        let processes = (try? localProcesses(homeDirectory: homeDirectory)) ?? []
         var lastError: Error = AntigravityUsageError.localServiceUnavailable
+        var loginError: Error?
         let commandBinary = resolveCommandBinary(environment: environment)
         let commandVersion: (UInt, UInt, UInt)? = if let commandBinary {
             try? await agyVersion(binary: commandBinary, environment: environment)
@@ -283,9 +289,11 @@ nonisolated enum AntigravityUsageFetcher {
                 throw CancellationError()
             } catch {
                 lastError = error
+                if error as? AntigravityUsageError == .loginRequired { loginError = error }
             }
         }
 
+        let processes = (try? localProcesses(homeDirectory: homeDirectory)) ?? []
         for process in processes.filter({ $0.kind == .app }) {
             do {
                 return try await fetchLocal(process: process, now: now)
@@ -322,7 +330,7 @@ nonisolated enum AntigravityUsageFetcher {
 
         if let commandBinary,
            let commandVersion,
-           commandVersion >= minimumPrintUsageVersion {
+           commandVersion >= minimumPrintUsageVersion, loginError == nil {
             do {
                 return try await fetchPrintUsage(binary: commandBinary, environment: environment, now: now)
             } catch is CancellationError {
@@ -341,7 +349,7 @@ nonisolated enum AntigravityUsageFetcher {
                 lastError = error
             }
         }
-        throw lastError
+        throw loginError ?? lastError
     }
 
     static func localEndpoints(for process: LocalProcess, listeningPorts: [Int]) -> [LocalEndpoint] {
@@ -641,13 +649,37 @@ nonisolated enum AntigravityUsageFetcher {
         return (major, minor)
     }
 
-    private static func quotaFamily(_ value: String) -> (rank: Int, title: String?) {
+    private static func quotaFamily(_ value: String, description: String?) -> (rank: Int, title: String?) {
         let normalized = value.lowercased()
         if normalized.contains("gemini") { return (0, "Gemini") }
-        if normalized.contains("claude") || normalized.contains(otherFamilyAbbreviation.lowercased()) {
-            return (1, "Claude/\(otherFamilyAbbreviation)")
+        // agy 的组名可能是旧的，说明里明确列出的模型清单更准；其他说明文字不当清单用。
+        let prefix = "models within this group:"
+        if let description = description?.lowercased(), description.hasPrefix(prefix) {
+            let roster = description.dropFirst(prefix.count)
+            if roster.split(separator: ",").allSatisfy({ otherFamilyTitle(in: String($0)) != nil }),
+               let title = otherFamilyTitle(in: String(roster)) {
+                return (1, title)
+            }
         }
-        return (2, nil)
+        return otherFamilyTitle(in: normalized).map { (1, $0) } ?? (2, nil)
+    }
+
+    private static func otherFamilyTitle(in lowercased: String) -> String? {
+        let titles = [
+            lowercased.contains("claude") ? "Claude" : nil,
+            lowercased.contains(otherFamilyAbbreviation.lowercased()) || lowercased.contains(otherVendorName)
+                ? otherFamilyAbbreviation : nil,
+        ].compactMap { $0 }
+        return titles.isEmpty ? nil : titles.joined(separator: "/")
+    }
+
+    // 第三方额度只剩一个家族时用它自己的名字。
+    private static func otherCoreLabel(_ windows: [UsageWindow]) -> String {
+        let titles = Set(windows.map { otherFamilyTitle(in: $0.label.lowercased()) })
+        guard titles.count == 1, let title = titles.first ?? nil, !title.contains("/") else {
+            return "Claude and \(otherFamilyAbbreviation) models"
+        }
+        return "\(title) models"
     }
 
     private static func familyKey(_ window: UsageWindow) -> String {
@@ -1256,14 +1288,23 @@ nonisolated enum AntigravityUsageFetcher {
         let task = Task.detached(priority: .utility) { () throws -> Data in
             let process = Process()
             let output = Pipe()
+            let errorOutput = Pipe()
             process.executableURL = URL(fileURLWithPath: binary)
             process.arguments = arguments
             process.environment = environment
             process.currentDirectoryURL = workingDirectory
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = output
-            process.standardError = FileHandle.nullDevice
+            process.standardError = errorOutput
             let readHandle = output.fileHandleForReading
+            let errorHandle = errorOutput.fileHandleForReading
+            let errorCapture = SubprocessCapture(maxBytes: 65_536)
+            errorHandle.readabilityHandler = { errorCapture.appendAvailable(from: $0) }
+            defer {
+                errorCapture.close()
+                errorHandle.readabilityHandler = nil
+                try? errorHandle.close()
+            }
             let capture = SubprocessCapture(maxBytes: maxOutputBytes)
             readHandle.readabilityHandler = { capture.appendAvailable(from: $0) }
             do {
@@ -1308,6 +1349,9 @@ nonisolated enum AntigravityUsageFetcher {
             if cancellation.isCancelled() { throw CancellationError() }
             if overflowed { throw AntigravityUsageError.unreadableResponse("CLI output exceeded limit") }
             if timedOut || process.terminationStatus != 0 || data.isEmpty {
+                if !timedOut, isLoginFailure(String(decoding: errorCapture.snapshot().0, as: UTF8.self)) {
+                    throw AntigravityUsageError.loginRequired
+                }
                 throw AntigravityUsageError.localServiceUnavailable
             }
             return data
@@ -1317,6 +1361,15 @@ nonisolated enum AntigravityUsageFetcher {
         } onCancel: {
             cancellation.cancel()
         }
+    }
+
+    // “currently not signed in” 会在自动续期前短暂出现，不能算；只认确实登录不了的提示。
+    private static func isLoginFailure(_ text: String) -> Bool {
+        text.range(
+            of: #"select\s+login\s+method|not\s+logged\s+into\s+antigravity|keyring\s*auth\s*:\s*timed\s+out\b"#
+                + #"|invalid_grant|token\s+has\s+been\s+expired\s+or\s+revoked"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
     }
 
     private static func terminateSubprocess(_ process: Process) {

@@ -58,9 +58,13 @@ struct MoonshotUsageTests {
         }
     }
 
-    @Test
-    func unsuccessfulPayloadReturnsProviderCodeAndStatusError() {
-        let data = Data(#"{"code":401,"data":{"available_balance":0,"voucher_balance":0,"cash_balance":0},"scode":"unauthorized","status":false}"#.utf8)
+    @Test(arguments: [
+        #""data":{"available_balance":0,"voucher_balance":0,"cash_balance":0},"#,
+        #""data":null,"#,
+        "",
+    ])
+    func unsuccessfulPayloadReturnsProviderCodeAndStatusError(balanceField: String) {
+        let data = Data(#"{"code":401,\#(balanceField)"scode":"unauthorized","status":false}"#.utf8)
 
         #expect(throws: MoonshotUsageError.apiError("code 401, scode unauthorized")) {
             _ = try MoonshotUsageFetcher.parseSummary(data)

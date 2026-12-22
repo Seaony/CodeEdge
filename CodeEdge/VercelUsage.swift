@@ -7,6 +7,7 @@ nonisolated enum VercelUsageError: LocalizedError, Equatable {
     case invalidTeamID
     case authenticationExpired(Int)
     case permissionDenied(Int)
+    case teamKeyRequired
     case rateLimited
     case providerUnavailable(Int)
     case networkError(String)
@@ -34,6 +35,11 @@ nonisolated enum VercelUsageError: LocalizedError, Equatable {
             AppLocalization.text("Vercel 认证失败（HTTP \(status)）", "Vercel API returned HTTP \(status).")
         case let .permissionDenied(status):
             AppLocalization.text("Vercel 拒绝访问（HTTP \(status)）", "Vercel API returned HTTP \(status).")
+        case .teamKeyRequired:
+            AppLocalization.text(
+                "Vercel 拒绝访问（HTTP 403），请使用团队的 AI Gateway API Key 读取余额与 Token Pass",
+                "Vercel AI Gateway returned HTTP 403. Use a team AI Gateway API key to read credits and Token Pass usage."
+            )
         case .rateLimited:
             AppLocalization.text("Vercel 请求过于频繁，请稍后重试", "Vercel API rate limit reached.")
         case let .providerUnavailable(status):
@@ -51,16 +57,77 @@ nonisolated enum VercelUsageError: LocalizedError, Equatable {
     }
 }
 
+nonisolated struct VercelTokenPass: Sendable, Equatable {
+    struct Window: Sendable, Equatable {
+        let limitUSD: Double
+        let usedUSD: Double
+        let resetsAt: Date?
+    }
+
+    /// nil 表示接口没给出，不等于 0。
+    let remainingUSD: Double?
+    let resetsAt: Date
+    let window: Window?
+
+    var details: [UsageDetail] {
+        var rows = [
+            UsageDetail(
+                id: "vercel-token-pass-remaining",
+                label: AppLocalization.text("Token Pass 剩余", "Token Pass remaining"),
+                value: remainingUSD.map(VercelUsageSnapshot.usd) ?? AppLocalization.text("暂不可用", "Unavailable")
+            ),
+            UsageDetail(
+                id: "vercel-token-pass-reset",
+                label: AppLocalization.text("Token Pass 月度重置", "Token Pass monthly reset"),
+                value: resetsAt.formatted(
+                    .dateTime.month(.abbreviated).day().locale(AppLocalization.currentLanguage.locale)
+                )
+            ),
+        ]
+        if let window {
+            rows.append(UsageDetail(
+                id: "vercel-token-pass-window",
+                label: AppLocalization.text("Token Pass 5 小时", "Token Pass 5-hour"),
+                value: window.amounts
+            ))
+        }
+        return rows
+    }
+
+    var usageWindow: UsageWindow? {
+        guard let window, window.limitUSD > 0 else { return nil }
+        // 月度剩余比 5 小时窗口还少时，真正卡住的是月度额度。
+        let monthlyRemaining = remainingUSD.flatMap {
+            $0 < window.limitUSD && $0 <= max(0, window.limitUSD - window.usedUSD) ? $0 : nil
+        }
+        return UsageWindow(
+            id: "vercel-token-pass",
+            label: AppLocalization.text("Token Pass 5 小时", "Token Pass 5-hour"),
+            usedFraction: (monthlyRemaining.map { window.limitUSD - $0 } ?? window.usedUSD) / window.limitUSD,
+            resetsAt: monthlyRemaining == nil ? window.resetsAt : resetsAt,
+            detail: monthlyRemaining == nil ? window.amounts : nil,
+            windowMinutes: 300
+        )
+    }
+}
+
+private extension VercelTokenPass.Window {
+    nonisolated var amounts: String {
+        "\(VercelUsageSnapshot.usd(usedUSD)) / \(VercelUsageSnapshot.usd(limitUSD))"
+    }
+}
+
 nonisolated struct VercelUsageSnapshot: Sendable, Equatable {
     let availableBalanceUSD: Double
     let lifetimeSpendUSD: Double
+    var tokenPass: VercelTokenPass?
     let updatedAt: Date
 
     func toProviderUsage() -> ProviderUsage {
         ProviderUsage(
             id: ProviderID(rawValue: "vercel"),
             state: .ready,
-            windows: [],
+            windows: tokenPass?.usageWindow.map { [$0] } ?? [],
             balance: Self.usd(availableBalanceUSD),
             plan: nil,
             details: [
@@ -74,7 +141,7 @@ nonisolated struct VercelUsageSnapshot: Sendable, Equatable {
                     label: AppLocalization.text("累计消费", "Lifetime spend"),
                     value: Self.usd(lifetimeSpendUSD)
                 ),
-            ],
+            ] + (tokenPass?.details ?? []),
             updatedAt: updatedAt,
             message: nil
         )
@@ -152,12 +219,38 @@ nonisolated enum VercelUsageFetcher {
     static let teamIDEnvironmentKey = "VERCEL_TEAM_ID"
 
     private struct CreditResponse: Decodable {
+        struct TokenPass: Decodable {
+            struct Window: Decodable {
+                let limit: String
+                let used: String
+                let startedAt: String?
+                let resetsAt: String?
+
+                private enum CodingKeys: String, CodingKey {
+                    case limit, used
+                    case startedAt = "started_at"
+                    case resetsAt = "resets_at"
+                }
+            }
+
+            let remaining: String?
+            let resetsAt: String
+            let window: Window?
+
+            private enum CodingKeys: String, CodingKey {
+                case remaining, window
+                case resetsAt = "resets_at"
+            }
+        }
+
         let balance: String
         let totalUsed: String
+        let tokenPass: TokenPass?
 
         private enum CodingKeys: String, CodingKey {
             case balance
             case totalUsed = "total_used"
+            case tokenPass = "token_pass"
         }
     }
 
@@ -208,6 +301,7 @@ nonisolated enum VercelUsageFetcher {
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, http) = try await perform(request, session: session)
+        if http.statusCode == 403 { throw VercelUsageError.teamKeyRequired }
         guard http.statusCode == 200 else { throw VercelUsageError.apiError(http.statusCode) }
         return try parse(data, now: now).toProviderUsage()
     }
@@ -320,7 +414,43 @@ nonisolated enum VercelUsageFetcher {
               let spent = money(response.totalUsed), spent >= 0 else {
             throw VercelUsageError.invalidResponse
         }
-        return VercelUsageSnapshot(availableBalanceUSD: balance, lifetimeSpendUSD: spent, updatedAt: now)
+        return VercelUsageSnapshot(
+            availableBalanceUSD: balance, lifetimeSpendUSD: spent,
+            tokenPass: try response.tokenPass.map(parseTokenPass), updatedAt: now
+        )
+    }
+
+    private static func parseTokenPass(_ pass: CreditResponse.TokenPass) throws -> VercelTokenPass {
+        func credit(_ value: String) throws -> Double {
+            guard let amount = money(value), amount >= 0 else { throw VercelUsageError.invalidResponse }
+            return amount
+        }
+        func timestamp(_ value: String) throws -> Date {
+            guard let date = strictTimestamp(value) else { throw VercelUsageError.invalidResponse }
+            return date
+        }
+        if let started = pass.window?.startedAt { _ = try timestamp(started) }
+        return VercelTokenPass(
+            remainingUSD: try pass.remaining.map(credit),
+            resetsAt: try timestamp(pass.resetsAt),
+            window: try pass.window.map {
+                VercelTokenPass.Window(
+                    limitUSD: try credit($0.limit), usedUSD: try credit($0.used),
+                    resetsAt: try $0.resetsAt.map(timestamp)
+                )
+            }
+        )
+    }
+
+    /// 系统解析会把 2 月 30 日顺延到 3 月，先核对日期本身是否存在。
+    private static func strictTimestamp(_ value: String) -> Date? {
+        let formatter = ISO8601DateFormatter()
+        let day = String(value.prefix(10))
+        guard let midnight = formatter.date(from: day + "T00:00:00Z"),
+              formatter.string(from: midnight).hasPrefix(day) else { return nil }
+        if let date = formatter.date(from: value) { return date }
+        formatter.formatOptions.insert(.withFractionalSeconds)
+        return formatter.date(from: value)
     }
 
     private static func fetchVercelJSON(

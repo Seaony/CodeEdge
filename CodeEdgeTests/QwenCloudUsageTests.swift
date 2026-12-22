@@ -108,8 +108,55 @@ struct QwenCloudUsageTests {
             Self.cookie(name: "login_current_pk", domain: ".qwencloud.com"),
             Self.cookie(name: "sec_token", domain: ".qwencloud.com"),
         ]
-        #expect(QwenCloudUsageFetcher.isAuthenticatedSession(authenticated))
-        #expect(!QwenCloudUsageFetcher.isAuthenticatedSession(loggedOut))
+        #expect(QwenCloudUsageFetcher.authenticatedHeaders(authenticated, environment: [:]) != nil)
+        #expect(QwenCloudUsageFetcher.authenticatedHeaders(loggedOut, environment: [:]) == nil)
+        // 票据属于别的阿里系站点或已过期时不会发给 Qwen Cloud，不能算已登录。
+        let elsewhere = loggedOut + [Self.cookie(name: "login_aliyunid_ticket", domain: ".aliyun.com")]
+        #expect(QwenCloudUsageFetcher.authenticatedHeaders(elsewhere, environment: [:]) == nil)
+    }
+
+    @Test(arguments: [302, 307, 401])
+    func expiredTeamSessionIsReportedAsRejectedCredentials(status: Int) async throws {
+        QwenCloudTestURLProtocol.handler = { request in
+            Self.response(url: try #require(request.url), body: "", status: status)
+        }
+        defer { QwenCloudTestURLProtocol.handler = nil }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [QwenCloudTestURLProtocol.self]
+        await #expect(throws: QwenCloudUsageError.invalidCredentials) {
+            _ = try await QwenCloudUsageFetcher.fetch(
+                credential: "login_qwencloud_ticket=ticket",
+                session: URLSession(configuration: configuration), environment: [:]
+            )
+        }
+    }
+
+    @Test
+    func redirectsNeverCarryCredentialsOutOfOrBackIntoTheConsole() throws {
+        let api = try #require(URL(string: "https://cs-data.qwencloud.com/data/api.json"))
+        let dashboard = try #require(URL(string: "https://home.qwencloud.com/billing"))
+        let login = try #require(URL(string: "https://account.example.com/login"))
+        let delegate = OneConsoleRedirectDelegate(
+            apiURL: api, dashboardURL: dashboard, apiCookieHeader: "api=1", dashboardCookieHeader: "dash=1"
+        )
+        var original = URLRequest(url: dashboard)
+        original.setValue("dash=1", forHTTPHeaderField: "Cookie")
+        let task = URLSession.shared.dataTask(with: original)
+        func redirect(from source: URL, to target: URL) throws -> URLRequest? {
+            let response = try #require(HTTPURLResponse(url: source, statusCode: 302, httpVersion: nil, headerFields: nil))
+            var next = original
+            next.url = target
+            var routed: URLRequest?
+            delegate.urlSession(
+                URLSession.shared, task: task, willPerformHTTPRedirection: response, newRequest: next
+            ) { routed = $0 }
+            return routed
+        }
+        let outgoing = try #require(try redirect(from: dashboard, to: login))
+        #expect(outgoing.value(forHTTPHeaderField: "Cookie") == nil)
+        #expect(try redirect(from: login, to: dashboard) == nil)
+        let internalHop = try #require(try redirect(from: api, to: dashboard))
+        #expect(internalHop.value(forHTTPHeaderField: "Cookie") == "dash=1")
     }
 
     @Test
@@ -238,7 +285,7 @@ private final class QwenCloudTestURLProtocol: URLProtocol {
     nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
 
     override static func canInit(with request: URLRequest) -> Bool {
-        request.url?.host == "qwen.test"
+        true
     }
 
     override static func canonicalRequest(for request: URLRequest) -> URLRequest {

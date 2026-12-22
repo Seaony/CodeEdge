@@ -536,6 +536,44 @@ struct AntigravityUsageTests {
     }
 
     @Test
+    func thirdPartyLabelsFollowTheReportedModelList() throws {
+        let other = Self.otherAbbreviation
+        let mixed = ["Claude/\(other) weekly", "Claude and \(other) models"]
+        func labels(_ description: String, name: String? = nil) throws -> [String] {
+            let usage = try AntigravityUsageFetcher.parseCLIUsageReport(data: Data("""
+            {"groups":[{"name":"\(name ?? "Claude and \(other) models")","description":"\(description)",
+              "buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.8}]}]}
+            """.utf8))
+            #expect(usage.additionalWindows.map(\.id) == ["antigravity-quota-summary-3p-weekly"])
+            return usage.additionalWindows.map(\.label) + usage.windows.map(\.label)
+        }
+        #expect(try labels("Models within this group: Claude Opus 5.5, Claude Sonnet 5.5") == ["Claude weekly", "Claude models"])
+        #expect(try labels("Models within this group: \(other)-OSS") == ["\(other) weekly", "\(other) models"])
+        #expect(try labels("", name: "Claude models") == ["Claude weekly", "Claude models"])
+        #expect(try labels("Models within this group: Claude Opus, \(other)-OSS") == mixed)
+        // 不是明确清单，或清单里有不认识的模型时，不改组名。
+        #expect(try labels("Usage example: Claude Opus") == mixed)
+        #expect(try labels("Models within this group: Claude Sonnet, Unknown Model") == mixed)
+    }
+
+    @Test(arguments: [
+        ("oauth2: \"invalid_grant\" \"Token has been expired or revoked.\"", AntigravityUsageError.loginRequired),
+        ("Post \"https://example.com\": connection refused", .localServiceUnavailable),
+    ])
+    func expiredAgyLoginIsReportedSeparately(stderr: String, expected: AntigravityUsageError) async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "codeedge-fake-agy-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appending(path: "agy")
+        try Data("#!/bin/sh\n/bin/cat <<'EOF' >&2\n\(stderr)\nEOF\nexit 1\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        await #expect(throws: expected) {
+            _ = try await AntigravityUsageFetcher.fetchUsageJSON(binary: script.path, environment: [:])
+        }
+    }
+
+    @Test
     func directQuotaPayloadMatchesTheCommandEnvelope() throws {
         let groups = #"{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.6,"reset_time":"2026-12-17T05:27:51Z"}]}]}"#
         let wrapped = try AntigravityUsageFetcher.parseCLIUsageReport(

@@ -56,11 +56,14 @@ nonisolated enum MoonshotUsageFetcher {
         let region: MoonshotUsageRegion
     }
 
-    private struct BalanceResponse: Decodable {
+    private struct ResponseStatus: Decodable {
         let code: Int
-        let data: BalanceData
         let scode: String
         let status: Bool
+    }
+
+    private struct BalanceResponse: Decodable {
+        let data: BalanceData
     }
 
     private struct BalanceData: Decodable {
@@ -171,24 +174,28 @@ nonisolated enum MoonshotUsageFetcher {
         region: MoonshotUsageRegion = .international,
         now: Date = Date()
     ) throws -> Summary {
-        let response: BalanceResponse
-        do {
-            response = try JSONDecoder().decode(BalanceResponse.self, from: data)
-        } catch {
-            throw MoonshotUsageError.parseFailed(error.localizedDescription)
+        // 报错时 data 可能缺失或为 null，先看状态再解析余额，免得真正的错误被盖成解析失败。
+        let status = try decode(ResponseStatus.self, from: data)
+        guard status.code == 0, status.status else {
+            throw MoonshotUsageError.apiError("code \(status.code), scode \(status.scode)")
         }
-
-        guard response.code == 0, response.status else {
-            throw MoonshotUsageError.apiError("code \(response.code), scode \(response.scode)")
-        }
+        let balance = try decode(BalanceResponse.self, from: data).data
 
         return Summary(
-            availableBalance: response.data.availableBalance,
-            voucherBalance: response.data.voucherBalance,
-            cashBalance: response.data.cashBalance,
+            availableBalance: balance.availableBalance,
+            voucherBalance: balance.voucherBalance,
+            cashBalance: balance.cashBalance,
             updatedAt: now,
             region: region
         )
+    }
+
+    private static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            throw MoonshotUsageError.parseFailed(error.localizedDescription)
+        }
     }
 
     static func providerUsage(summary: Summary) -> ProviderUsage {
