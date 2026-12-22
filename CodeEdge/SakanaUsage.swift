@@ -5,6 +5,13 @@ nonisolated enum SakanaUsageError: LocalizedError, Equatable {
     case loginRequired
     case apiError(Int)
     case parseFailed(String)
+    case missingCredentials
+    case missingAPIKey
+    case apiKeyRejected
+    case rateLimited
+    case usageUnavailable(Int)
+    case usageFailed(Int)
+    case usageParseFailed
 
     var errorDescription: String? {
         switch self {
@@ -16,6 +23,21 @@ nonisolated enum SakanaUsageError: LocalizedError, Equatable {
             AppLocalization.text("Sakana 账单请求失败（HTTP \(status)）", "Sakana billing failed (HTTP \(status))")
         case let .parseFailed(message):
             AppLocalization.text("无法解析 Sakana 账单页面：\(message)", "Failed to parse Sakana billing page: \(message)")
+        case .missingCredentials:
+            AppLocalization.text("缺少 Sakana Cookie 标头或 API Key", "Missing Sakana cookie header or API key")
+        case .missingAPIKey:
+            AppLocalization.text("缺少 Sakana API Key", "Missing Sakana API key")
+        case .apiKeyRejected:
+            AppLocalization.text("Sakana API Key 无效或已过期", "Sakana API key is invalid or expired")
+        case .rateLimited:
+            AppLocalization.text("Sakana 用量接口请求过于频繁", "Sakana usage API rate limit reached")
+        case let .usageUnavailable(status):
+            AppLocalization.text(
+                "Sakana 用量接口暂不可用（HTTP \(status)）", "Sakana usage API is unavailable (HTTP \(status))")
+        case let .usageFailed(status):
+            AppLocalization.text("Sakana 用量请求失败（HTTP \(status)）", "Sakana usage API failed (HTTP \(status))")
+        case .usageParseFailed:
+            AppLocalization.text("无法解析 Sakana 用量数据", "Failed to parse Sakana usage data")
         }
     }
 }
@@ -99,13 +121,29 @@ nonisolated enum SakanaUsageFetcher {
     private static let billingURL = URL(string: "https://console.sakana.ai/billing")!
     private static let payAsYouGoURL = URL(string: "https://console.sakana.ai/billing?tab=payAsYouGo")!
 
+    private static let usageURL = URL(string: "https://api.sakana.ai/v1/usage")!
+
     static func fetch(
+        source: ProviderSource = .automatic,
         cookie rawCookie: String?,
+        apiKey rawAPIKey: String? = nil,
         session: URLSession,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         now: Date = Date(),
         includeOptionalUsage: Bool = true
     ) async throws -> ProviderUsage {
+        // 旧版只有网页一种读法：存过 Cookie 的自动模式继续走网页，Cookie 坏了也不改用 API Key。
+        let hasSavedCookie = rawCookie?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            || normalizedCookie(environment["SAKANA_COOKIE"]) != nil
+        if source == .token || source == .automatic && !hasSavedCookie {
+            guard let apiKey = normalizedAPIKey(rawAPIKey)
+                ?? normalizedAPIKey(environment["CODEXBAR_SAKANA_API_KEY"])
+            else {
+                throw source == .token ? SakanaUsageError.missingAPIKey : SakanaUsageError.missingCredentials
+            }
+            return try await fetchUsageAPI(
+                apiKey: apiKey, session: session, now: now, includeOptionalUsage: includeOptionalUsage)
+        }
         guard let cookie = normalizedCookie(rawCookie) ?? normalizedCookie(environment["SAKANA_COOKIE"]) else {
             throw SakanaUsageError.missingCookie
         }
@@ -138,6 +176,105 @@ nonisolated enum SakanaUsageFetcher {
             optionalTask?.cancel()
             throw error
         }
+    }
+
+    static func normalizedAPIKey(_ raw: String?) -> String? {
+        let quotes = CharacterSet(charactersIn: "\"'")
+        var value = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: quotes)
+        if value.lowercased().hasPrefix("bearer ") { value = String(value.dropFirst(7)) }
+        value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    private static func fetchUsageAPI(
+        apiKey: String,
+        session: URLSession,
+        now: Date,
+        includeOptionalUsage: Bool
+    ) async throws -> ProviderUsage {
+        var request = URLRequest(url: usageURL)
+        request.timeoutInterval = 15
+        request.httpShouldHandleCookies = false
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        // 不跟随跳转，免得 Key 被带到别处。
+        let requestSession = guardedSession(copying: session)
+        defer { requestSession.finishTasksAndInvalidate() }
+        let (data, response) = try await FetchDiagnostics.data(for: request, session: requestSession)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        switch status {
+        case 200: break
+        case 401, 403: throw SakanaUsageError.apiKeyRejected
+        case 429: throw SakanaUsageError.rateLimited
+        case 500...: throw SakanaUsageError.usageUnavailable(status)
+        default: throw SakanaUsageError.usageFailed(status)
+        }
+        return try parseUsageResponse(data, now: now, includeOptionalUsage: includeOptionalUsage)
+    }
+
+    static func parseUsageResponse(
+        _ data: Data,
+        now: Date = Date(),
+        includeOptionalUsage: Bool = true
+    ) throws -> ProviderUsage {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw SakanaUsageError.usageParseFailed
+        }
+        let mode = root["billing_mode"] as? String
+        let plan: String? = switch mode {
+        case "subscription": "Subscription"
+        case "subscription_then_payasyougo": "Subscription, then pay-as-you-go"
+        case "payasyougo": "Pay-as-you-go"
+        case "postpaid_invoice": "Postpaid invoice"
+        default: nil
+        }
+        let subscribed = mode == "subscription" || mode == "subscription_then_payasyougo"
+        var balance: Double?
+        if includeOptionalUsage, let value = root["pay_as_you_go"], !(value is NSNull) {
+            guard let object = value as? [String: Any],
+                  let microUSD = number(object["available_amount_micro_usd"]),
+                  microUSD >= 0, microUSD <= 9_007_199_254_740_991, microUSD == microUSD.rounded()
+            else { throw SakanaUsageError.usageParseFailed }
+            balance = microUSD / 1_000_000
+        }
+        // 什么都认不出时按读取失败处理，保留上次的缓存。
+        guard plan != nil || balance != nil else { throw SakanaUsageError.usageParseFailed }
+        let snapshot = Snapshot(
+            planName: plan,
+            priceLabel: nil,
+            fiveHour: subscribed ? try apiWindow(root["window_usage"]) : nil,
+            weekly: subscribed ? try apiWindow(root["weekly_usage"]) : nil,
+            payAsYouGo: balance.map { PayAsYouGo(creditBalance: $0, periodUsageTotal: nil, periodLabel: nil) },
+            updatedAt: now
+        )
+        return snapshot.providerUsage()
+    }
+
+    private static func apiWindow(_ value: Any?) throws -> QuotaWindow? {
+        guard let value, !(value is NSNull) else { return nil }
+        guard let object = value as? [String: Any],
+              let percent = number(object["usage_percent"]), percent >= 0
+        else { throw SakanaUsageError.usageParseFailed }
+        var resetsAt: Date?
+        if let raw = object["reset_at"], !(raw is NSNull), raw as? String != "" {
+            let formatter = ISO8601DateFormatter()
+            let text = raw as? String ?? ""
+            resetsAt = formatter.date(from: text)
+            if resetsAt == nil {
+                formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                resetsAt = formatter.date(from: text)
+            }
+            guard resetsAt != nil else { throw SakanaUsageError.usageParseFailed }
+        }
+        return QuotaWindow(usedFraction: min(percent / 100, 1), resetsAt: resetsAt)
+    }
+
+    private static func number(_ value: Any?) -> Double? {
+        // JSON 布尔值也是 NSNumber，要单独挡掉。
+        guard let value = value as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+              value.doubleValue.isFinite
+        else { return nil }
+        return value.doubleValue
     }
 
     private static func fetchBilling(cookie: String, session: URLSession, now: Date) async throws -> Snapshot {

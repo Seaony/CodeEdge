@@ -219,6 +219,10 @@ private struct ProviderConfigurationView: View {
     @State private var managementSecret: String
     @State private var secondarySecret: String
     @State private var stepFunManualToken: String
+    @State private var stepFunIntlUsername: String
+    @State private var stepFunIntlPassword: String
+    @State private var stepFunIntlManualToken: String
+    @State private var sakanaAPIKey: String
     @State private var mistralAPIKey: String
     @State private var bedrockAuthMode: String
     @State private var bedrockProfile: String
@@ -255,6 +259,9 @@ private struct ProviderConfigurationView: View {
                     environment: ProcessInfo.processInfo.environment
                 ).rawValue
             }
+        }
+        if providerID == "stepfun", configuration.endpoint.isEmpty {
+            configuration.endpoint = StepFunRegion.china.rawValue
         }
         if descriptor.id.rawValue == "windsurf", configuration.account.isEmpty {
             configuration.account = WindsurfSessionSource.automatic.rawValue
@@ -309,6 +316,13 @@ private struct ProviderConfigurationView: View {
             && storedStepFunManualToken.isEmpty
             ? secret
             : storedStepFunManualToken)
+        _stepFunIntlUsername = State(initialValue: providerID == "stepfun"
+            ? readSecret(StepFunRegion.international.storageKey("username")) : "")
+        _stepFunIntlPassword = State(initialValue: providerID == "stepfun"
+            ? readSecret(StepFunRegion.international.storageKey("password")) : "")
+        _stepFunIntlManualToken = State(initialValue: providerID == "stepfun"
+            ? readSecret(StepFunRegion.international.storageKey("manual-token")) : "")
+        _sakanaAPIKey = State(initialValue: providerID == "sakana" ? readSecret("api-key") : "")
         _mistralAPIKey = State(initialValue: providerID == "mistral" ? readSecret("api-key") : "")
         _deepSeekProfiles = State(initialValue: [])
         _credentialReadError = State(initialValue: readError)
@@ -481,6 +495,17 @@ private struct ProviderConfigurationView: View {
                 }
 
             }
+            if descriptor.id.rawValue == "stepfun" {
+                ProviderSettingsLabeledRow(title: copy.text("API 区域", "API region")) {
+                    CodeEdgeMenuPicker(
+                        title: copy.text("API 区域", "API region"), selection: $configuration.endpoint,
+                        options: [
+                            (StepFunRegion.china.rawValue, copy.text("中国大陆", "China")),
+                            (StepFunRegion.international.rawValue, copy.text("国际", "International"))
+                        ]
+                    )
+                }
+            }
             if descriptor.id.rawValue == "notion" {
                 ProviderSettingsTextField(
                     title: copy.text("Workspace ID（可选）", "Workspace ID (optional)"),
@@ -554,7 +579,7 @@ private struct ProviderConfigurationView: View {
             {
                 ProviderSettingsTextField(
                     title: configurationAccountLabel,
-                    text: $configuration.account
+                    text: configurationAccount
                 )
             }
         } footer: {
@@ -581,6 +606,13 @@ private struct ProviderConfigurationView: View {
                             "Switching regions requires that region's API key. Automatic mode also reads MOONSHOT_REGION."
                         ))
 
+                }
+                if descriptor.id.rawValue == "stepfun" {
+                    Text(
+                        copy.text(
+                            "用户名、密码和令牌按区域分开保存，切换区域后需要填写该区域的凭据。",
+                            "Usernames, passwords, and tokens are saved per region. Enter that region's credentials after switching."
+                        ))
                 }
                 if descriptor.id.rawValue == "notion" {
                     Text(
@@ -629,6 +661,9 @@ private struct ProviderConfigurationView: View {
                 )
             } else {
                 ProviderSettingsSecretField(title: secretLabel, text: authenticationSecret)
+            }
+            if descriptor.id.rawValue == "sakana", configuration.source == .automatic {
+                ProviderSettingsSecretField(title: "Sakana API Key", text: $sakanaAPIKey)
             }
             if descriptor.id.rawValue == "openrouter" {
                 ProviderSettingsSecretField(
@@ -860,7 +895,7 @@ private struct ProviderConfigurationView: View {
             return copy.text("Cookie 标头或会话值", "Cookie header or session value")
         }
         if descriptor.id.rawValue == "sakana" {
-            return copy.text("Cookie 标头", "Cookie header")
+            return configuration.source == .token ? "Sakana API Key" : copy.text("Cookie 标头", "Cookie header")
         }
         if descriptor.id.rawValue == "abacus" {
             return copy.text("Cookie 标头或 cURL", "Cookie header or cURL")
@@ -1042,6 +1077,13 @@ private struct ProviderConfigurationView: View {
             return switch source {
             case .automatic: copy.text("自动导入浏览器 Cookie", "Automatic browser cookies")
             case .token: copy.text("API Key（额度）", "API key (allowances)")
+            default: copy.text("手动 Cookie", "Manual Cookie")
+            }
+        }
+        if descriptor.id.rawValue == "sakana" {
+            return switch source {
+            case .automatic: copy.text("自动（已存 Cookie 优先，否则 API Key）", "Auto (saved Cookie, else API key)")
+            case .token: "API Key"
             default: copy.text("手动 Cookie", "Manual Cookie")
             }
         }
@@ -1290,6 +1332,16 @@ private struct ProviderConfigurationView: View {
                     for: descriptor.id,
                     key: "manual-token"
                 )
+                let intl = StepFunRegion.international
+                try store.preferences.setAuxiliarySecret(
+                    stepFunIntlUsername, for: descriptor.id, key: intl.storageKey("username"))
+                try store.preferences.setAuxiliarySecret(
+                    stepFunIntlPassword, for: descriptor.id, key: intl.storageKey("password"))
+                try store.preferences.setAuxiliarySecret(
+                    stepFunIntlManualToken, for: descriptor.id, key: intl.storageKey("manual-token"))
+            }
+            if descriptor.id.rawValue == "sakana" {
+                try store.preferences.setAuxiliarySecret(sakanaAPIKey, for: descriptor.id, key: "api-key")
             }
             if descriptor.id.rawValue == "mistral" {
                 try store.preferences.setAuxiliarySecret(mistralAPIKey, for: descriptor.id, key: "api-key")
@@ -1303,9 +1355,21 @@ private struct ProviderConfigurationView: View {
         }
     }
 
+    private var configurationAccount: Binding<String> {
+        descriptor.id.rawValue == "stepfun" && StepFunRegion(configured: configuration.endpoint) == .international
+            ? $stepFunIntlUsername : $configuration.account
+    }
+
     private var authenticationSecret: Binding<String> {
-        if descriptor.id.rawValue == "stepfun", configuration.source == .token {
-            return $stepFunManualToken
+        if descriptor.id.rawValue == "stepfun" {
+            let international = StepFunRegion(configured: configuration.endpoint) == .international
+            if configuration.source == .token {
+                return international ? $stepFunIntlManualToken : $stepFunManualToken
+            }
+            return international ? $stepFunIntlPassword : $secret
+        }
+        if descriptor.id.rawValue == "sakana", configuration.source == .token {
+            return $sakanaAPIKey
         }
         if descriptor.id.rawValue == "siliconflow", configuration.source == .cookie {
             return $secondarySecret

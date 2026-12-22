@@ -286,28 +286,29 @@ actor UsageCollector: UsageCollecting {
             )
         }
         if descriptor.id.rawValue == "stepfun" {
+            let region = StepFunRegion(configured: configuration.endpoint)
             let stored = await MainActor.run {
-                let preferences = ProviderPreferences.shared
-                return (
-                    manual: preferences.auxiliarySecret(for: descriptor.id, key: "manual-token"),
-                    cached: preferences.auxiliarySecret(for: descriptor.id, key: "session-token")
+                StepFunUsageFetcher.storedCredentials(
+                    region: region,
+                    source: configuration.source,
+                    mainUsername: configuration.account,
+                    mainSecret: secret,
+                    auxiliary: { ProviderPreferences.shared.auxiliarySecret(for: descriptor.id, key: $0) }
                 )
             }
-            let configuredSecret = configuration.source == .token
-                ? (stored.manual.isEmpty ? secret : stored.manual)
-                : secret
             return try await StepFunUsageFetcher.fetch(
                 source: configuration.source,
-                configuredUsername: configuration.account.isEmpty ? nil : configuration.account,
-                configuredSecret: configuredSecret.isEmpty ? nil : configuredSecret,
-                cachedToken: stored.cached.isEmpty ? nil : stored.cached,
+                region: region,
+                configuredUsername: stored.username.isEmpty ? nil : stored.username,
+                configuredSecret: stored.secret.isEmpty ? nil : stored.secret,
+                cachedToken: stored.cachedToken.isEmpty ? nil : stored.cachedToken,
                 session: session,
                 cachedTokenUpdater: { token in
                     await MainActor.run {
                         try? ProviderPreferences.shared.setAuxiliarySecret(
                             token ?? "",
                             for: descriptor.id,
-                            key: "session-token", invalidatesUsage: false, expectedRevision: usageRevision
+                            key: region.storageKey("session-token"), invalidatesUsage: false, expectedRevision: usageRevision
                         )
                     }
                 },
@@ -316,7 +317,7 @@ actor UsageCollector: UsageCollecting {
                         try? ProviderPreferences.shared.setAuxiliarySecret(
                             token,
                             for: descriptor.id,
-                            key: "manual-token", invalidatesUsage: false, expectedRevision: usageRevision
+                            key: region.storageKey("manual-token"), invalidatesUsage: false, expectedRevision: usageRevision
                         )
                     }
                 }
@@ -675,8 +676,14 @@ actor UsageCollector: UsageCollecting {
             )
         }
         if descriptor.id.rawValue == "sakana" {
+            // Cookie 读不出来不能当没存过，否则自动模式会改用 API Key 换了账号。
+            let cookie = try secret.isEmpty
+                ? ProviderPreferences.shared.editableSecret(for: descriptor.id) : secret
+            let apiKey = ProviderPreferences.shared.auxiliarySecret(for: descriptor.id, key: "api-key")
             return try await SakanaUsageFetcher.fetch(
-                cookie: resolvedSecret.isEmpty ? nil : resolvedSecret,
+                source: configuration.source,
+                cookie: cookie.isEmpty ? nil : cookie,
+                apiKey: apiKey.isEmpty ? nil : apiKey,
                 session: session
             )
         }

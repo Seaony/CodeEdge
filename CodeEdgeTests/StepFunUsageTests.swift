@@ -27,8 +27,8 @@ struct StepFunUsageTests {
     func webIDUsesRefreshTokenDeviceClaimAndFallsBackSafely() throws {
         let access = try Self.jwt(deviceID: "access-device")
         let refresh = try Self.jwt(deviceID: "refresh-device")
-        #expect(StepFunUsageFetcher.webID(forToken: "\(access)...\(refresh)") == "refresh-device")
-        #expect(StepFunUsageFetcher.webID(forToken: "not-a-jwt") == StepFunUsageFetcher.defaultWebID)
+        #expect(try StepFunUsageFetcher.webID(forToken: "\(access)...\(refresh)") == "refresh-device")
+        #expect(try StepFunUsageFetcher.webID(forToken: "not-a-jwt") == StepFunUsageFetcher.defaultWebID)
     }
 
     @Test
@@ -353,6 +353,17 @@ struct StepFunUsageTests {
         #expect(try StepFunUsageFetcher.parseSnapshot(Data(body.utf8)).isCreditPlan == expected)
     }
 
+    @Test(arguments: [
+        #"{"status":1,"subscription_credit_left_rate":""}"#,
+        #"{"status":1,"plan_credit_rate_limit":{"topup_credit_left_rate":"n/a"}}"#,
+        #"{"status":1,"five_hour_usage_left_rate":"","five_hour_usage_reset_time":"1746000000","weekly_usage_left_rate":0.6,"weekly_usage_reset_time":"1746500000"}"#,
+    ])
+    func unreadableRateFailsInsteadOfShowingAnExhaustedQuota(body: String) {
+        #expect(throws: StepFunUsageError.self) {
+            try StepFunUsageFetcher.parseSnapshot(Data(body.utf8))
+        }
+    }
+
     @Test
     func zeroCreditResetDoesNotInventAResetDate() throws {
         let snapshot = try StepFunUsageFetcher.parseSnapshot(Data(#"""
@@ -610,6 +621,135 @@ struct StepFunUsageTests {
                 return response(request, status: 404, body: "{}")
             }
         }
+    }
+
+    @Test
+    func savedMainlandCredentialsStayMainlandAndNeverReachInternational() async throws {
+        // 老用户分区域之前存下的：密码栏、手动令牌、会话缓存。
+        let old = ["manual-token": "cn-manual", "session-token": "cn-session"]
+        let mainland = StepFunRegion(configured: "")
+        let automatic = StepFunUsageFetcher.storedCredentials(
+            region: mainland, source: .automatic, mainUsername: "cn-user", mainSecret: "cn-password", auxiliary: { old[$0] ?? "" })
+        #expect(automatic.username == "cn-user")
+        #expect(automatic.secret == "cn-password")
+        #expect(automatic.cachedToken == "cn-session")
+        let manual = StepFunUsageFetcher.storedCredentials(
+            region: mainland, source: .token, mainUsername: "cn-user", mainSecret: "cn-password", auxiliary: { old[$0] ?? "" })
+        #expect(manual.secret == "cn-manual")
+        let oldest = StepFunUsageFetcher.storedCredentials(
+            region: mainland, source: .token, mainUsername: "cn-user", mainSecret: "legacy-token", auxiliary: { _ in "" })
+        #expect(oldest.secret == "legacy-token")
+
+        for source in [ProviderSource.automatic, .token] {
+            let international = StepFunUsageFetcher.storedCredentials(
+                region: .international, source: source, mainUsername: "cn-user", mainSecret: "cn-password", auxiliary: { old[$0] ?? "" })
+            #expect(international.username.isEmpty)
+            #expect(international.secret.isEmpty)
+            #expect(international.cachedToken.isEmpty)
+        }
+
+        let new = ["username-intl": "intl-user", "password-intl": "intl-password", "manual-token-intl": "intl-manual",
+                   "session-token-intl": "intl-session"]
+        let both = old.merging(new) { first, _ in first }
+        let international = StepFunUsageFetcher.storedCredentials(
+            region: .international, source: .automatic, mainUsername: "cn-user", mainSecret: "cn-password", auxiliary: { both[$0] ?? "" })
+        #expect(international.username == "intl-user")
+        #expect(international.secret == "intl-password")
+        #expect(international.cachedToken == "intl-session")
+        #expect(StepFunUsageFetcher.storedCredentials(
+            region: .international, source: .token, mainUsername: "cn-user", mainSecret: "cn-password", auxiliary: { both[$0] ?? "" }
+        ).secret == "intl-manual")
+    }
+
+    @Test
+    func internationalRegionSendsEveryRequestToInternationalHostAndAppID() async throws {
+        let recorder = StepFunRequestRecorder()
+        let session = Self.session { request in
+            recorder.append(request)
+            let path = request.url?.path ?? ""
+            if path.isEmpty || path == "/" {
+                return Self.response(
+                    request, status: 200, body: "{}", headers: ["Set-Cookie": "INGRESSCOOKIE=ingress; Path=/"])
+            }
+            if path.contains("PassportService") {
+                return Self.response(request, status: 200, body: #"{"accessToken":{"raw":"access"}}"#)
+            }
+            // 第一次用量请求失败，走一遍刷新接口。
+            if path.contains("QueryStepPlanRateLimit"),
+               !recorder.requests.contains(where: { $0.url?.path.contains("RefreshToken") == true }) {
+                return Self.response(request, status: 200, body: #"{"status":0,"message":"Unauthorized"}"#)
+            }
+            if path.contains("QueryStepPlanRateLimit") { return Self.usageResponse(request) }
+            return Self.response(request, status: 200, body: #"{"status":1}"#)
+        }
+        defer { StepFunTestURLProtocol.handler = nil }
+
+        _ = try await StepFunUsageFetcher.fetch(
+            source: .automatic, region: .international,
+            configuredUsername: "user", configuredSecret: "password",
+            environment: [:], session: session)
+
+        let requests = recorder.requests
+        for step in ["RegisterDevice", "SignInByPassword", "RefreshToken", "QueryStepPlanRateLimit",
+                     "GetStepPlanStatus"] {
+            #expect(requests.contains { $0.url?.path.contains(step) == true })
+        }
+        #expect(requests.allSatisfy { $0.url?.host == "platform.stepfun.ai" })
+        #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "oasis-appid") == "20700" })
+        #expect(requests.allSatisfy { !$0.httpShouldHandleCookies })
+    }
+
+    @Test(arguments: [(StepFunRegion.international, 10300), (StepFunRegion.china, 20700)])
+    func tokenFromOtherRegionIsNeverSent(region: StepFunRegion, appID: Int) async throws {
+        let recorder = StepFunRequestRecorder()
+        let session = Self.session { request in
+            recorder.append(request)
+            return Self.usageResponse(request)
+        }
+        defer { StepFunTestURLProtocol.handler = nil }
+        let payload = try JSONSerialization.data(withJSONObject: ["app_id": appID]).base64EncodedString()
+            .replacingOccurrences(of: "=", with: "")
+
+        await #expect(throws: StepFunUsageError.regionMismatch) {
+            _ = try await StepFunUsageFetcher.fetch(
+                source: .token, region: region, configuredUsername: nil,
+                configuredSecret: "header.\(payload).signature", environment: [:], session: session)
+        }
+        #expect(recorder.requests.isEmpty)
+    }
+
+    @Test
+    func emptyEnvironmentTokenCookieFallsThroughToPasswordLogin() async throws {
+        let session = Self.session { request in
+            let path = request.url?.path ?? ""
+            if path.isEmpty || path == "/" {
+                return Self.response(
+                    request, status: 200, body: "{}", headers: ["Set-Cookie": "INGRESSCOOKIE=ingress; Path=/"])
+            }
+            return Self.response(request, status: 200, body: #"{"accessToken":{"raw":"login-access"}}"#)
+        }
+        defer { StepFunTestURLProtocol.handler = nil }
+
+        let token = try await StepFunUsageFetcher.resolveToken(
+            source: .automatic, configuredUsername: nil, configuredSecret: nil, cachedToken: nil,
+            environment: [
+                "STEPFUN_TOKEN": "Oasis-Token=; other=1",
+                "STEPFUN_USERNAME": "user", "STEPFUN_PASSWORD": "password",
+            ],
+            session: session, allowCached: true)
+
+        #expect(token == .init(token: "login-access", source: .environmentLogin))
+    }
+
+    @Test
+    func topLevelSubscriptionCreditIsShownWhenNoCreditObjectExists() throws {
+        let snapshot = try StepFunUsageFetcher.parseSnapshot(Data(#"""
+        {"status":1,"subscription_credit_left_rate":0.25,"subscription_credit_reset_time":"1777899600"}
+        """#.utf8))
+        let window = StepFunUsageFetcher.providerUsage(snapshot).windows.first
+        #expect(window?.id == "stepfun-credits")
+        #expect(window?.usedFraction == 0.75)
+        #expect(window?.resetsAt == Date(timeIntervalSince1970: 1_777_899_600))
     }
 
     private static func usageResponse(_ request: URLRequest) -> (HTTPURLResponse, Data) {

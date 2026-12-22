@@ -9,6 +9,7 @@ nonisolated enum StepFunUsageError: LocalizedError, Equatable {
     case loginFailed(String)
     case tokenRefreshFailed(String)
     case deviceRegistrationFailed(String)
+    case regionMismatch
 
     var errorDescription: String? {
         switch self {
@@ -31,12 +32,35 @@ nonisolated enum StepFunUsageError: LocalizedError, Equatable {
             AppLocalization.text("StepFun Token 刷新失败：\(message)", "StepFun token refresh failed: \(message)")
         case let .deviceRegistrationFailed(message):
             AppLocalization.text("StepFun 设备注册失败：\(message)", "StepFun device registration failed: \(message)")
+        case .regionMismatch:
+            AppLocalization.text(
+                "Oasis-Token 与所选的 StepFun 区域不匹配",
+                "The Oasis-Token does not match the selected StepFun region."
+            )
         }
     }
 }
 
+nonisolated enum StepFunRegion: String, Sendable {
+    case china = "cn"
+    case international = "intl"
+
+    // 区域存在 configuration.endpoint 里，老配置是空串，按大陆处理。
+    init(configured: String) { self = StepFunRegion(rawValue: configured) ?? .china }
+
+    var platformURL: URL {
+        URL(string: self == .china ? "https://platform.stepfun.com" : "https://platform.stepfun.ai")!
+    }
+
+    var appID: String { self == .china ? "10300" : "20700" }
+
+    // 分区域之前的钥匙串条目一律归大陆；国际区另起名字，密码和令牌不会发错主机。
+    func storageKey(_ base: String) -> String { self == .china ? base : "\(base)-intl" }
+}
+
 nonisolated struct StepFunFlexibleNumber: Decodable, Sendable, Equatable {
-    let value: Double
+    // 认不出的内容留空，当成 0 会显示成额度用完。
+    let value: Double?
 
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -47,7 +71,7 @@ nonisolated struct StepFunFlexibleNumber: Decodable, Sendable, Equatable {
         } else if let value = try? container.decode(String.self), let number = Double(value) {
             self.value = number
         } else {
-            value = 0
+            value = nil
         }
     }
 }
@@ -128,6 +152,8 @@ nonisolated struct StepFunRateLimitResponse: Decodable, Sendable, Equatable {
     let weeklyUsageResetTime: StepFunFlexibleTimestamp?
     let planFamily: StepFunFlexibleNumber?
     let planCreditRateLimit: StepFunPlanCreditRateLimit?
+    let subscriptionCreditLeftRate: StepFunFlexibleNumber?
+    let subscriptionCreditResetTime: StepFunFlexibleTimestamp?
 
     enum CodingKeys: String, CodingKey {
         case status
@@ -140,6 +166,8 @@ nonisolated struct StepFunRateLimitResponse: Decodable, Sendable, Equatable {
         case weeklyUsageResetTime = "weekly_usage_reset_time"
         case planFamily = "plan_family"
         case planCreditRateLimit = "plan_credit_rate_limit"
+        case subscriptionCreditLeftRate = "subscription_credit_left_rate"
+        case subscriptionCreditResetTime = "subscription_credit_reset_time"
     }
 
     var isSuccess: Bool { status == 1 }
@@ -148,8 +176,9 @@ nonisolated struct StepFunRateLimitResponse: Decodable, Sendable, Equatable {
         let hasLiveWindow = (fiveHourUsageResetTime?.value ?? 0) > 0
             || (weeklyUsageResetTime?.value ?? 0) > 0
         if hasLiveWindow { return false }
-        let hasCreditPool = planCreditRateLimit?.subscriptionCreditLeftRate != nil
-            || planCreditRateLimit?.topupCreditLeftRate != nil
+        let hasCreditPool = subscriptionCreditLeftRate?.value != nil
+            || planCreditRateLimit?.subscriptionCreditLeftRate?.value != nil
+            || planCreditRateLimit?.topupCreditLeftRate?.value != nil
             || !(planCreditRateLimit?.creditBuckets?.isEmpty ?? true)
         if hasCreditPool { return true }
         return planFamily.map { $0.value == 2 } ?? false
@@ -230,29 +259,13 @@ nonisolated enum StepFunUsageFetcher {
         let raw: String
     }
 
-    static let platformURL = URL(string: "https://platform.stepfun.com")!
-    static let usageURL = URL(
-        string: "https://platform.stepfun.com/api/step.openapi.devcenter.Dashboard/QueryStepPlanRateLimit"
-    )!
-    static let planStatusURL = URL(
-        string: "https://platform.stepfun.com/api/step.openapi.devcenter.Dashboard/GetStepPlanStatus"
-    )!
-    static let registerDeviceURL = URL(
-        string: "https://platform.stepfun.com/passport/proto.api.passport.v1.PassportService/RegisterDevice"
-    )!
-    static let loginURL = URL(
-        string: "https://platform.stepfun.com/passport/proto.api.passport.v1.PassportService/SignInByPassword"
-    )!
-    static let refreshTokenURL = URL(
-        string: "https://platform.stepfun.com/passport/proto.api.passport.v1.PassportService/RefreshToken"
-    )!
     static let defaultWebID = "c8a1002d2c457e758785a9979832217c7c0b884c"
-    static let appID = "10300"
+    private static let dashboardPath = "api/step.openapi.devcenter.Dashboard"
+    private static let passportPath = "passport/proto.api.passport.v1.PassportService"
     static let timeout: TimeInterval = 15
 
     private static let baseHeaders: [String: String] = [
         "content-type": "application/json",
-        "oasis-appid": appID,
         "oasis-platform": "web",
         "oasis-webid": defaultWebID,
         "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -261,6 +274,7 @@ nonisolated enum StepFunUsageFetcher {
 
     static func fetch(
         source: ProviderSource,
+        region: StepFunRegion = .china,
         configuredUsername: String?,
         configuredSecret: String?,
         cachedToken: String? = nil,
@@ -272,6 +286,7 @@ nonisolated enum StepFunUsageFetcher {
     ) async throws -> ProviderUsage {
         let resolved = try await resolveToken(
             source: source,
+            region: region,
             configuredUsername: configuredUsername,
             configuredSecret: configuredSecret,
             cachedToken: cachedToken,
@@ -281,13 +296,14 @@ nonisolated enum StepFunUsageFetcher {
             cachedTokenUpdater: cachedTokenUpdater
         )
         do {
-            let snapshot = try await fetchUsage(token: resolved.token, session: session, now: now)
+            let snapshot = try await fetchUsage(token: resolved.token, region: region, session: session, now: now)
             return providerUsage(snapshot)
         } catch let error where isAuthenticationFailure(error) {
             return try await recoverFromAuthenticationFailure(
                 original: resolved,
                 originalError: error,
                 source: source,
+                region: region,
                 configuredUsername: configuredUsername,
                 configuredSecret: configuredSecret,
                 environment: environment,
@@ -299,12 +315,32 @@ nonisolated enum StepFunUsageFetcher {
         }
     }
 
+    // 按区域挑出已保存的凭据；mainUsername 和 mainSecret 是分区域之前的用户名、密码栏，只属于大陆。
+    static func storedCredentials(
+        region: StepFunRegion,
+        source: ProviderSource,
+        mainUsername: String,
+        mainSecret: String,
+        auxiliary: (String) -> String
+    ) -> (username: String, secret: String, cachedToken: String) {
+        let username = region == .china ? mainUsername : auxiliary(region.storageKey("username"))
+        let password = region == .china ? mainSecret : auxiliary(region.storageKey("password"))
+        var secret = password
+        if source == .token {
+            let manual = auxiliary(region.storageKey("manual-token"))
+            // 大陆旧版把手动令牌存在密码栏里。
+            secret = manual.isEmpty && region == .china ? mainSecret : manual
+        }
+        return (username, secret, auxiliary(region.storageKey("session-token")))
+    }
+
     static func cleanedEnvironmentValue(_ key: String, environment: [String: String]) -> String? {
         cleaned(environment[key])
     }
 
     static func resolveToken(
         source: ProviderSource,
+        region: StepFunRegion = .china,
         configuredUsername: String?,
         configuredSecret: String?,
         cachedToken: String?,
@@ -324,42 +360,51 @@ nonisolated enum StepFunUsageFetcher {
             return ResolvedToken(token: StepFunTokenNormalizer.normalize(token), source: .cached)
         }
         if let username = cleaned(configuredUsername), let password = cleaned(configuredSecret) {
-            let token = try await login(username: username, password: password, session: session)
+            let token = try await login(username: username, password: password, region: region, session: session)
             await cachedTokenUpdater?(token)
             return ResolvedToken(token: token, source: .settingsLogin)
         }
-        if let token = cleanedEnvironmentValue("STEPFUN_TOKEN", environment: environment) {
-            return ResolvedToken(token: StepFunTokenNormalizer.normalize(token), source: .environmentToken)
+        let environmentToken = StepFunTokenNormalizer.normalize(
+            cleanedEnvironmentValue("STEPFUN_TOKEN", environment: environment) ?? ""
+        )
+        if !environmentToken.isEmpty {
+            return ResolvedToken(token: environmentToken, source: .environmentToken)
         }
         if let username = cleanedEnvironmentValue("STEPFUN_USERNAME", environment: environment),
            let password = cleanedEnvironmentValue("STEPFUN_PASSWORD", environment: environment) {
-            let token = try await login(username: username, password: password, session: session)
+            let token = try await login(username: username, password: password, region: region, session: session)
             await cachedTokenUpdater?(token)
             return ResolvedToken(token: token, source: .environmentLogin)
         }
         throw StepFunUsageError.missingCredentials
     }
 
-    static func login(username: String, password: String, session: URLSession) async throws -> String {
+    static func login(
+        username: String, password: String, region: StepFunRegion = .china, session: URLSession
+    ) async throws -> String {
         guard let username = cleaned(username), let password = cleaned(password) else {
             throw StepFunUsageError.missingCredentials
         }
-        let ingressCookie = try await getIngressCookie(session: session)
-        let anonymousToken = try await registerDevice(ingressCookie: ingressCookie, session: session)
+        let ingressCookie = try await getIngressCookie(region: region, session: session)
+        let anonymousToken = try await registerDevice(ingressCookie: ingressCookie, region: region, session: session)
         return try await signInByPassword(
             username: username,
             password: password,
             ingressCookie: ingressCookie,
             anonymousToken: anonymousToken,
+            region: region,
             session: session
         )
     }
 
-    static func refreshToken(_ rawToken: String, session: URLSession) async throws -> String {
+    static func refreshToken(
+        _ rawToken: String, region: StepFunRegion = .china, session: URLSession
+    ) async throws -> String {
         let token = StepFunTokenNormalizer.normalize(rawToken)
         guard !token.isEmpty else { throw StepFunUsageError.missingToken }
-        let webID = webID(forToken: token)
-        var request = authenticatedRequest(url: refreshTokenURL, token: token, webID: webID)
+        var request = try authenticatedRequest(
+            region: region, path: "\(passportPath)/RefreshToken", token: token
+        )
         request.setValue(token, forHTTPHeaderField: "Oasis-Token")
         let (data, response) = try await response(for: request, session: session)
         guard response.statusCode == 200 else {
@@ -374,24 +419,26 @@ nonisolated enum StepFunUsageFetcher {
         guard let accessToken = cleaned(decoded.accessToken?.raw) else {
             throw StepFunUsageError.tokenRefreshFailed("No access token in refresh response")
         }
-        return combinedToken(accessToken: accessToken, refreshToken: cleaned(decoded.refreshToken?.raw))
+        return try validatedToken(accessToken: accessToken, refreshToken: decoded.refreshToken?.raw, region: region)
     }
 
     static func fetchUsage(
         token rawToken: String,
+        region: StepFunRegion = .china,
         session: URLSession,
         now: Date = Date()
     ) async throws -> StepFunUsageSnapshot {
         let token = StepFunTokenNormalizer.normalize(rawToken)
         guard !token.isEmpty else { throw StepFunUsageError.missingToken }
-        let webID = webID(forToken: token)
-        let request = authenticatedRequest(url: usageURL, token: token, webID: webID)
+        let request = try authenticatedRequest(
+            region: region, path: "\(dashboardPath)/QueryStepPlanRateLimit", token: token
+        )
         let (data, response) = try await response(for: request, session: session)
         guard response.statusCode == 200 else {
             throw StepFunUsageError.apiError("HTTP \(response.statusCode)")
         }
         var snapshot = try parseSnapshot(data, now: now)
-        if let planName = try? await queryPlanStatus(token: token, session: session) {
+        if let planName = try? await queryPlanStatus(token: token, region: region, session: session) {
             snapshot = StepFunUsageSnapshot(
                 fiveHourUsageLeftRate: snapshot.fiveHourUsageLeftRate,
                 weeklyUsageLeftRate: snapshot.weeklyUsageLeftRate,
@@ -425,15 +472,16 @@ nonisolated enum StepFunUsageFetcher {
         let fiveHourReset = decoded.fiveHourUsageResetTime?.value ?? 0
         let weeklyReset = decoded.weeklyUsageResetTime?.value ?? 0
         if !decoded.isCreditPlan {
-            guard decoded.fiveHourUsageLeftRate != nil,
-                  decoded.weeklyUsageLeftRate != nil,
+            guard decoded.fiveHourUsageLeftRate?.value != nil,
+                  decoded.weeklyUsageLeftRate?.value != nil,
                   decoded.fiveHourUsageResetTime != nil,
                   decoded.weeklyUsageResetTime != nil
             else {
                 throw StepFunUsageError.parseFailed("Missing usage rate or reset time fields")
             }
         }
-        let creditResetTime = decoded.planCreditRateLimit?.subscriptionCreditResetTime.flatMap {
+        let creditResetTime = (decoded.planCreditRateLimit?.subscriptionCreditResetTime
+            ?? decoded.subscriptionCreditResetTime).flatMap {
             $0.value > 0 ? Date(timeIntervalSince1970: TimeInterval($0.value)) : nil
         }
         return StepFunUsageSnapshot(
@@ -443,7 +491,8 @@ nonisolated enum StepFunUsageFetcher {
             weeklyUsageResetTime: Date(timeIntervalSince1970: TimeInterval(weeklyReset)),
             planName: nil,
             updatedAt: now,
-            creditLeftRate: decoded.planCreditRateLimit?.totalCreditLeftRate,
+            creditLeftRate: decoded.planCreditRateLimit?.totalCreditLeftRate
+                ?? decoded.subscriptionCreditLeftRate?.value,
             creditResetTime: creditResetTime,
             isCreditPlan: decoded.isCreditPlan
         )
@@ -490,11 +539,19 @@ nonisolated enum StepFunUsageFetcher {
         )
     }
 
-    static func webID(forToken token: String) -> String {
+    // 任意一半 JWT 声明了别的区域就拒绝发送；设备 ID 优先取刷新令牌那一半。
+    static func webID(forToken token: String, region: StepFunRegion = .china) throws -> String {
+        var deviceID: String?
         for half in token.components(separatedBy: "...").reversed() {
-            if let deviceID = extractDeviceID(from: half), !deviceID.isEmpty { return deviceID }
+            guard let claims = claims(from: half) else { continue }
+            if let appID = claims["app_id"], "\(appID)" != region.appID {
+                throw StepFunUsageError.regionMismatch
+            }
+            if deviceID == nil, let value = claims["device_id"] as? String, !value.isEmpty {
+                deviceID = value
+            }
         }
-        return defaultWebID
+        return deviceID ?? defaultWebID
     }
 
     static func isAuthenticationFailure(_ error: Error) -> Bool {
@@ -514,6 +571,7 @@ nonisolated enum StepFunUsageFetcher {
         original: ResolvedToken,
         originalError: Error,
         source: ProviderSource,
+        region: StepFunRegion,
         configuredUsername: String?,
         configuredSecret: String?,
         environment: [String: String],
@@ -524,7 +582,7 @@ nonisolated enum StepFunUsageFetcher {
     ) async throws -> ProviderUsage {
         let refreshed: String
         do {
-            refreshed = try await refreshToken(original.token, session: session)
+            refreshed = try await refreshToken(original.token, region: region, session: session)
         } catch {
             if original.source == .cached {
                 await cachedTokenUpdater?(nil)
@@ -532,6 +590,7 @@ nonisolated enum StepFunUsageFetcher {
                 do {
                     fallback = try await resolveToken(
                         source: source,
+                        region: region,
                         configuredUsername: configuredUsername,
                         configuredSecret: configuredSecret,
                         cachedToken: nil,
@@ -547,7 +606,7 @@ nonisolated enum StepFunUsageFetcher {
                 }
                 if let fallback {
                     do {
-                        let snapshot = try await fetchUsage(token: fallback.token, session: session, now: now)
+                        let snapshot = try await fetchUsage(token: fallback.token, region: region, session: session, now: now)
                         return providerUsage(snapshot)
                     } catch {
                         if !isAuthenticationFailure(error) { throw error }
@@ -556,13 +615,14 @@ nonisolated enum StepFunUsageFetcher {
             }
             if let loginToken = try await loginTokenIfAvailable(
                 originalSource: original.source,
+                region: region,
                 configuredUsername: configuredUsername,
                 configuredSecret: configuredSecret,
                 environment: environment,
                 session: session,
                 cachedTokenUpdater: cachedTokenUpdater
             ) {
-                let snapshot = try await fetchUsage(token: loginToken, session: session, now: now)
+                let snapshot = try await fetchUsage(token: loginToken, region: region, session: session, now: now)
                 return providerUsage(snapshot)
             }
             throw actionableAuthenticationError(for: original.source, originalError: originalError)
@@ -578,18 +638,19 @@ nonisolated enum StepFunUsageFetcher {
         }
 
         do {
-            let snapshot = try await fetchUsage(token: refreshed, session: session, now: now)
+            let snapshot = try await fetchUsage(token: refreshed, region: region, session: session, now: now)
             return providerUsage(snapshot)
         } catch let retryError where isAuthenticationFailure(retryError) {
             if let loginToken = try await loginTokenIfAvailable(
                 originalSource: original.source,
+                region: region,
                 configuredUsername: configuredUsername,
                 configuredSecret: configuredSecret,
                 environment: environment,
                 session: session,
                 cachedTokenUpdater: cachedTokenUpdater
             ) {
-                let snapshot = try await fetchUsage(token: loginToken, session: session, now: now)
+                let snapshot = try await fetchUsage(token: loginToken, region: region, session: session, now: now)
                 return providerUsage(snapshot)
             }
             throw actionableAuthenticationError(for: original.source, originalError: originalError)
@@ -598,6 +659,7 @@ nonisolated enum StepFunUsageFetcher {
 
     private static func loginTokenIfAvailable(
         originalSource: TokenSource,
+        region: StepFunRegion,
         configuredUsername: String?,
         configuredSecret: String?,
         environment: [String: String],
@@ -606,13 +668,13 @@ nonisolated enum StepFunUsageFetcher {
     ) async throws -> String? {
         if originalSource == .manual { return nil }
         if let username = cleaned(configuredUsername), let password = cleaned(configuredSecret) {
-            let token = try await login(username: username, password: password, session: session)
+            let token = try await login(username: username, password: password, region: region, session: session)
             await cachedTokenUpdater?(token)
             return token
         }
         if let username = cleanedEnvironmentValue("STEPFUN_USERNAME", environment: environment),
            let password = cleanedEnvironmentValue("STEPFUN_PASSWORD", environment: environment) {
-            let token = try await login(username: username, password: password, session: session)
+            let token = try await login(username: username, password: password, region: region, session: session)
             await cachedTokenUpdater?(token)
             return token
         }
@@ -640,10 +702,10 @@ nonisolated enum StepFunUsageFetcher {
         return .apiError("\(message). \(suffix)")
     }
 
-    private static func getIngressCookie(session: URLSession) async throws -> String {
-        var request = URLRequest(url: platformURL)
+    private static func getIngressCookie(region: StepFunRegion, session: URLSession) async throws -> String {
+        var request = URLRequest(url: region.platformURL)
         request.httpMethod = "GET"
-        applyBaseHeaders(to: &request)
+        applyBaseHeaders(to: &request, region: region)
         let (_, response) = try await response(for: request, session: session)
         for (key, rawValue) in response.allHeaderFields {
             guard String(describing: key).lowercased() == "set-cookie" else { continue }
@@ -651,18 +713,16 @@ nonisolated enum StepFunUsageFetcher {
             guard let cookie = cookieValue(named: "INGRESSCOOKIE", in: value) else { continue }
             return cookie
         }
-        if let cookies = session.configuration.httpCookieStorage?.cookies(for: platformURL),
-           let cookie = cookies.first(where: { $0.name == "INGRESSCOOKIE" }) {
-            return cookie.value
-        }
         throw StepFunUsageError.loginFailed("Could not obtain INGRESSCOOKIE")
     }
 
-    private static func registerDevice(ingressCookie: String, session: URLSession) async throws -> String {
-        var request = URLRequest(url: registerDeviceURL)
+    private static func registerDevice(
+        ingressCookie: String, region: StepFunRegion, session: URLSession
+    ) async throws -> String {
+        var request = URLRequest(url: region.platformURL.appendingPathComponent("\(passportPath)/RegisterDevice"))
         request.httpMethod = "POST"
         request.httpBody = Data("{}".utf8)
-        applyBaseHeaders(to: &request)
+        applyBaseHeaders(to: &request, region: region)
         request.setValue("INGRESSCOOKIE=\(ingressCookie)", forHTTPHeaderField: "Cookie")
         let (data, response) = try await response(for: request, session: session)
         guard response.statusCode == 200 else {
@@ -677,7 +737,7 @@ nonisolated enum StepFunUsageFetcher {
         guard let accessToken = cleaned(decoded.accessToken?.raw) else {
             throw StepFunUsageError.deviceRegistrationFailed("No access token in RegisterDevice response")
         }
-        return combinedToken(accessToken: accessToken, refreshToken: cleaned(decoded.refreshToken?.raw))
+        return try validatedToken(accessToken: accessToken, refreshToken: decoded.refreshToken?.raw, region: region)
     }
 
     private static func signInByPassword(
@@ -685,13 +745,14 @@ nonisolated enum StepFunUsageFetcher {
         password: String,
         ingressCookie: String,
         anonymousToken: String,
+        region: StepFunRegion,
         session: URLSession
     ) async throws -> String {
-        var request = URLRequest(url: loginURL)
+        var request = URLRequest(url: region.platformURL.appendingPathComponent("\(passportPath)/SignInByPassword"))
         request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject: ["username": username, "password": password])
-        applyBaseHeaders(to: &request)
-        let webID = webID(forToken: anonymousToken)
+        applyBaseHeaders(to: &request, region: region)
+        let webID = try webID(forToken: anonymousToken, region: region)
         request.setValue(webID, forHTTPHeaderField: "oasis-webid")
         request.setValue(
             "Oasis-Token=\(anonymousToken); Oasis-Webid=\(webID); INGRESSCOOKIE=\(ingressCookie)",
@@ -710,29 +771,38 @@ nonisolated enum StepFunUsageFetcher {
         guard let accessToken = cleaned(decoded.accessToken?.raw) else {
             throw StepFunUsageError.loginFailed("No access token in login response")
         }
-        return combinedToken(accessToken: accessToken, refreshToken: cleaned(decoded.refreshToken?.raw))
+        return try validatedToken(accessToken: accessToken, refreshToken: decoded.refreshToken?.raw, region: region)
     }
 
-    private static func queryPlanStatus(token: String, session: URLSession) async throws -> String? {
-        let webID = webID(forToken: token)
-        let request = authenticatedRequest(url: planStatusURL, token: token, webID: webID)
+    private static func queryPlanStatus(
+        token: String, region: StepFunRegion, session: URLSession
+    ) async throws -> String? {
+        let request = try authenticatedRequest(
+            region: region, path: "\(dashboardPath)/GetStepPlanStatus", token: token
+        )
         let (data, response) = try await response(for: request, session: session)
         guard response.statusCode == 200 else { return nil }
         guard let decoded = try? JSONDecoder().decode(PlanStatusResponse.self, from: data) else { return nil }
         return decoded.planName
     }
 
-    private static func authenticatedRequest(url: URL, token: String, webID: String) -> URLRequest {
-        var request = URLRequest(url: url)
+    private static func authenticatedRequest(
+        region: StepFunRegion, path: String, token: String
+    ) throws -> URLRequest {
+        let webID = try webID(forToken: token, region: region)
+        var request = URLRequest(url: region.platformURL.appendingPathComponent(path))
         request.httpMethod = "POST"
         request.httpBody = Data("{}".utf8)
-        applyBaseHeaders(to: &request)
+        applyBaseHeaders(to: &request, region: region)
         request.setValue(webID, forHTTPHeaderField: "oasis-webid")
         request.setValue("Oasis-Token=\(token); Oasis-Webid=\(webID)", forHTTPHeaderField: "Cookie")
         return request
     }
 
-    private static func applyBaseHeaders(to request: inout URLRequest) {
+    private static func applyBaseHeaders(to request: inout URLRequest, region: StepFunRegion) {
+        // 只发手动拼的 Cookie，不让系统把另一次登录存下的带上。
+        request.httpShouldHandleCookies = false
+        request.setValue(region.appID, forHTTPHeaderField: "oasis-appid")
         for (key, value) in baseHeaders {
             request.setValue(value, forHTTPHeaderField: key)
         }
@@ -758,7 +828,7 @@ nonisolated enum StepFunUsageFetcher {
         }
     }
 
-    private static func extractDeviceID(from token: String) -> String? {
+    private static func claims(from token: String) -> [String: Any]? {
         let parts = token.components(separatedBy: ".")
         guard parts.count >= 2 else { return nil }
         var payload = parts[1]
@@ -768,12 +838,15 @@ nonisolated enum StepFunUsageFetcher {
         guard let data = Data(base64Encoded: payload),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
-        return root["device_id"] as? String
+        return root
     }
 
-    private static func combinedToken(accessToken: String, refreshToken: String?) -> String {
-        guard let refreshToken, !refreshToken.isEmpty else { return accessToken }
-        return "\(accessToken)...\(refreshToken)"
+    private static func validatedToken(
+        accessToken: String, refreshToken: String?, region: StepFunRegion
+    ) throws -> String {
+        let token = cleaned(refreshToken).map { "\(accessToken)...\($0)" } ?? accessToken
+        _ = try webID(forToken: token, region: region)
+        return token
     }
 
     private static func cookieValue(named name: String, in header: String) -> String? {

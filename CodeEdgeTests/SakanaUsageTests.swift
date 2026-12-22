@@ -187,6 +187,100 @@ struct SakanaUsageTests {
         SakanaTestURLProtocol.handler = nil
     }
 
+    @Test
+    func savedCookieKeepsAutomaticModeOnWebAndKeyIsOnlySentToUsageAPI() async throws {
+        let recorder = SakanaRequestRecorder()
+        SakanaTestURLProtocol.handler = { request in
+            recorder.append(request)
+            if request.url?.host == "api.sakana.ai" {
+                return (200, Data(#"{"billing_mode":"payasyougo"}"#.utf8))
+            }
+            return (200, Data(Self.billingHTML.utf8))
+        }
+        defer { SakanaTestURLProtocol.handler = nil }
+
+        _ = try await SakanaUsageFetcher.fetch(
+            cookie: "session=abc", apiKey: "saved-key", session: Self.session(), environment: [:])
+        #expect(recorder.requests.allSatisfy { $0.url?.host == "console.sakana.ai" })
+        #expect(recorder.requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+
+        // 坏掉的 Cookie 不能悄悄换成 API Key 那个账号。
+        recorder.removeAll()
+        await #expect(throws: SakanaUsageError.missingCookie) {
+            _ = try await SakanaUsageFetcher.fetch(
+                cookie: "not-a-cookie", apiKey: "saved-key", session: Self.session(), environment: [:])
+        }
+        #expect(recorder.requests.isEmpty)
+
+        for (source, cookie) in [(ProviderSource.automatic, nil), (.token, "session=abc")] as [(ProviderSource, String?)] {
+            recorder.removeAll()
+            _ = try await SakanaUsageFetcher.fetch(
+                source: source, cookie: cookie, apiKey: "Bearer saved-key", session: Self.session(), environment: [:])
+            let request = try #require(recorder.requests.first)
+            #expect(recorder.requests.count == 1)
+            #expect(request.url?.absoluteString == "https://api.sakana.ai/v1/usage")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer saved-key")
+            #expect(request.value(forHTTPHeaderField: "Cookie") == nil)
+        }
+
+        // 别的工具写进 SAKANA_API_KEY 的可能是第三方密钥，不能读。
+        recorder.removeAll()
+        await #expect(throws: SakanaUsageError.missingCredentials) {
+            _ = try await SakanaUsageFetcher.fetch(
+                cookie: nil, session: Self.session(), environment: ["SAKANA_API_KEY": "other"])
+        }
+        #expect(recorder.requests.isEmpty)
+    }
+
+    @Test
+    func usageAPIMapsQuotasOnlyForSubscriptionsAndBalanceInDollars() throws {
+        let body = #"""
+        {"billing_mode":"subscription_then_payasyougo",
+         "window_usage":{"usage_percent":10.5,"reset_at":"2026-11-20T10:43:32Z"},
+         "weekly_usage":{"usage_percent":32,"reset_at":"2026-11-23T00:00:00.500Z"},
+         "pay_as_you_go":{"available_amount_micro_usd":12345678}}
+        """#
+        let usage = try SakanaUsageFetcher.parseUsageResponse(Data(body.utf8))
+        #expect(usage.windows.map(\.usedFraction) == [0.105, 0.32])
+        #expect(usage.windows.allSatisfy { $0.resetsAt != nil })
+        #expect(usage.plan == "Subscription, then pay-as-you-go")
+        #expect(usage.details.first?.value == "$12.35")
+
+        let prepaid = try SakanaUsageFetcher.parseUsageResponse(Data(
+            body.replacing("subscription_then_payasyougo", with: "payasyougo").utf8))
+        #expect(prepaid.windows.isEmpty)
+        #expect(prepaid.details.first?.value == "$12.35")
+    }
+
+    @Test(arguments: [
+        "not-json", "[]", "{}",
+        #"{"billing_mode":"subscription","window_usage":{}}"#,
+        #"{"billing_mode":"subscription","window_usage":{"usage_percent":-1}}"#,
+        #"{"billing_mode":"subscription","window_usage":{"usage_percent":true}}"#,
+        #"{"billing_mode":"subscription","weekly_usage":{"usage_percent":1,"reset_at":"soon"}}"#,
+        #"{"billing_mode":"payasyougo","pay_as_you_go":{"available_amount_micro_usd":-1}}"#,
+        #"{"billing_mode":"payasyougo","pay_as_you_go":{"available_amount_micro_usd":1.5}}"#,
+        #"{"billing_mode":"payasyougo","pay_as_you_go":{}}"#,
+    ])
+    func usageAPIRejectsUnreadableValuesInsteadOfShowingZero(body: String) {
+        #expect(throws: SakanaUsageError.usageParseFailed) {
+            _ = try SakanaUsageFetcher.parseUsageResponse(Data(body.utf8))
+        }
+    }
+
+    @Test(arguments: [
+        (401, SakanaUsageError.apiKeyRejected), (403, .apiKeyRejected), (429, .rateLimited),
+        (503, .usageUnavailable(503)), (404, .usageFailed(404)),
+    ])
+    func usageAPIStatusCodesAreFailures(status: Int, expected: SakanaUsageError) async {
+        SakanaTestURLProtocol.handler = { _ in (status, Data()) }
+        defer { SakanaTestURLProtocol.handler = nil }
+        await #expect(throws: expected) {
+            _ = try await SakanaUsageFetcher.fetch(
+                source: .token, cookie: nil, apiKey: "key", session: Self.session(), environment: [:])
+        }
+    }
+
     private static func session() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [SakanaTestURLProtocol.self]

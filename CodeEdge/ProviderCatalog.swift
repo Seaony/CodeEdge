@@ -56,7 +56,7 @@ enum ProviderCatalog {
         item("perplexity", "Perplexity", "Credits", "Bonus credits", .credits, [.cookie], ["PERPLEXITY_SESSION_TOKEN", "PERPLEXITY_COOKIE"], "p.circle", 0.69),
         item("mimo", "Xiaomi MiMo", "Credits", "Window", .credits, [.token, .cookie], ["MIMO_API_KEY"], "xmark.circle", 0.71),
         item("doubao", "Doubao", "5-hour", "Weekly", .quota, [.command, .token], ["ARK_API_KEY", "VOLCENGINE_API_KEY", "DOUBAO_API_KEY"], "circle.grid.cross", 0.73),
-        item("sakana", "Sakana " + letterPair, "5-hour", "Weekly", .quota, [.cookie], ["SAKANA_COOKIE"], "fish", 0.75),
+        item("sakana", "Sakana " + letterPair, "5-hour", "Weekly", .quota, [.cookie, .token], ["SAKANA_COOKIE", "CODEXBAR_SAKANA_API_KEY"], "fish", 0.75),
         item("abacus", "Abacus " + letterPair, "Credits", "Weekly", .credits, [.cookie], [], "function", 0.77),
         item("mistral", "Mistral", "Balance", "", .balance, [.cookie, .token], ["MISTRAL_API_KEY"], "cloud.sun", 0.79),
         item("deepseek", "DeepSeek", "Balance", "", .balance, [.token, .cookie], ["DEEPSEEK_API_KEY", "DEEPSEEK_KEY"], "scope", 0.81),
